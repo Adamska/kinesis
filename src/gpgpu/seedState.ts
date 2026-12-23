@@ -5,6 +5,7 @@ const SHELL_RADII = [0.5, 0.95, 1.4] as const
 const SHELL_THICKNESS = 0.035
 const DUST_FRACTION = 0.3
 const DUST_RADIUS = 1.6
+const SPARK_SCALE = 0.02
 
 function createStateTexture(data: Float32Array, size: number): DataTexture {
   const texture = new DataTexture(data, size, size, RGBAFormat, FloatType)
@@ -22,9 +23,10 @@ export interface SeedState {
 /**
  * Seeds the cloud as thin concentric shells suspended in sparse dust. Thin sheets
  * are what an incompressible flow folds into visible structure; a uniform ball
- * would stay uniform forever.
+ * would stay uniform forever. A `compact` cloud is the same one shrunk to a spark, for
+ * the opening to burst.
  */
-export function createSeedState(size: number, seed = 0x4b494e45): SeedState {
+export function createSeedState(size: number, compact = false, seed = 0x4b494e45): SeedState {
   const random = mulberry32(seed)
   const count = size * size
   const position = new Float32Array(count * 4)
@@ -55,6 +57,7 @@ export function createSeedState(size: number, seed = 0x4b494e45): SeedState {
       radius = SHELL_RADII[shell] + jitter
     }
 
+    if (compact) radius *= SPARK_SCALE
     position[offset] = radius * sinTheta * Math.cos(azimuth)
     position[offset + 1] = radius * cosTheta
     position[offset + 2] = radius * sinTheta * Math.sin(azimuth)

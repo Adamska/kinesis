@@ -10,9 +10,6 @@ import {
 import fullscreenVertex from '../shaders/fullscreen.vert?raw'
 import trailFragment from '../shaders/trail.frag?raw'
 
-// Time for an afterglow to fade to 1/e of its brightness.
-const AFTERGLOW_SECONDS = 0.04
-
 const createHistory = () => new WebGLRenderTarget(1, 1, { type: HalfFloatType, depthBuffer: false })
 
 /**
@@ -21,6 +18,10 @@ const createHistory = () => new WebGLRenderTarget(1, 1, { type: HalfFloatType, d
  * 120 Hz as at 60 Hz.
  */
 export class TrailPass extends Pass {
+  /** Scales the afterglow, from none at 0 to full at 1. */
+  strength = 1
+  /** Seconds for an afterglow to fade to 1/e of its brightness. */
+  afterglow = 0.04
   private readonly blend: ShaderMaterial
   private readonly copy = new CopyMaterial()
   private history = createHistory()
@@ -59,7 +60,9 @@ export class TrailPass extends Pass {
     const uniforms = this.blend.uniforms
     uniforms.inputBuffer.value = inputBuffer.texture
     uniforms.uHistory.value = this.history.texture
-    uniforms.uPersistence.value = this.primed ? Math.exp(-Math.min(deltaTime, 0.1) / AFTERGLOW_SECONDS) : 0
+    uniforms.uPersistence.value = this.primed
+      ? this.strength * Math.exp(-Math.min(deltaTime, 0.1) / this.afterglow)
+      : 0
     this.fullscreenMaterial = this.blend
     renderer.setRenderTarget(this.output)
     renderer.render(this.scene, this.camera)

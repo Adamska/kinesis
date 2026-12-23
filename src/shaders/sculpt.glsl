@@ -1,6 +1,6 @@
 // Share of all particles that gather into a sculpting hand; the rest keep flowing
 // around it, so the hand reads as a form inside the fluid rather than replacing it.
-const float SCULPT_SHARE = 0.6;
+const float SCULPT_SHARE = 0.42;
 // Particles join one after another over this share of the sculpt ramp, then take
 // SCULPT_SOFTNESS of it to settle, so the hand fills in as a stream, not all at once.
 const float SCULPT_SPREAD = 0.65;
@@ -8,7 +8,7 @@ const float SCULPT_SOFTNESS = 0.35;
 
 // Brighter settled particles would saturate: a hand packs a large share of the cloud
 // into a small volume, so each of them is drawn this much dimmer.
-const float SCULPT_DIM = 0.2;
+const float SCULPT_DIM = 0.4;
 
 // Overload of a fist about to explode (charge in [0, 1], see ForceDirector): the fist
 // squeezes in, trembles, heats up and throbs with a quickening heartbeat.
@@ -17,7 +17,10 @@ const float CHARGE_TREMOR = 1.2;
 const float CHARGE_GLOW = 1.6;
 // A fist packs the same particles into a third of the hand's area, so they are dimmed
 // further as it charges; its heat shows in their color rather than in raw brightness.
-const float CHARGE_DIM = 0.1;
+const float CHARGE_DIM = 0.27;
+
+// Share of the particles that an explosion leaves glowing in the air as embers.
+const float EMBER_SHARE = 0.05;
 
 /**
  * Integer hash (pcg3d) of a particle's texel and a salt, in [0, 1). Hashing the
@@ -34,6 +37,22 @@ float sculptHash(vec2 cell, uint salt) {
   v.y += v.z * v.x;
   v.z += v.x * v.y;
   return float(v.x >> 8u) / 16777216.0;
+}
+
+/**
+ * How much a particle of energy `energy` moves as an ember while `embers` last, from 0
+ * to 1. Embers hang in the air almost to the end.
+ */
+float emberOf(vec2 cell, float energy, float embers) {
+  return sculptHash(cell, 23u) < EMBER_SHARE ? smoothstep(0.0, 0.15, embers) * smoothstep(0.25, 1.2, energy) : 0.0;
+}
+
+/**
+ * How much it glows as one. The glow dies out well before the ember stops hanging, so
+ * what goes back to the cloud does so unseen.
+ */
+float emberGlow(vec2 cell, float energy, float embers) {
+  return sculptHash(cell, 23u) < EMBER_SHARE ? smoothstep(0.2, 0.62, embers) * smoothstep(0.25, 1.2, energy) : 0.0;
 }
 
 /**

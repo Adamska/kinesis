@@ -62,8 +62,11 @@ export function ForceReticles() {
       const reticle = reticles[index]
       const uniforms = reticle.material.uniforms
       reticle.position.copy(point.position)
-      reticle.visible = point.presence > 0.01
-      uniforms.uPresence.value = point.presence
+      // A sculpted hand shows where it is by itself.
+      // Nor does a blast need a mark at its center.
+      const presence = point.presence * (1 - point.sculpt) * (1 - point.blast)
+      reticle.visible = presence > 0.01
+      uniforms.uPresence.value = presence
       uniforms.uPinch.value = point.pinch
       uniforms.uImpulse.value = point.impulse
       // Ticks turn faster while the well is closed, in the direction the matter spins.

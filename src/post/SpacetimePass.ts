@@ -1,5 +1,13 @@
 import { Pass } from 'postprocessing'
-import { NoBlending, ShaderMaterial, Vector4, type Texture, type WebGLRenderer, type WebGLRenderTarget } from 'three'
+import {
+  NoBlending,
+  ShaderMaterial,
+  Vector3,
+  Vector4,
+  type Texture,
+  type WebGLRenderer,
+  type WebGLRenderTarget,
+} from 'three'
 import { FORCE_POINT_COUNT } from '../gpgpu/forceField'
 import fullscreenVertex from '../shaders/fullscreen.vert?raw'
 import spacetimeFragment from '../shaders/spacetime.frag?raw'
@@ -14,6 +22,9 @@ const vectors = () => Array.from({ length: FORCE_POINT_COUNT }, () => new Vector
 export class SpacetimePass extends Pass {
   readonly lens = vectors()
   readonly ripple = vectors()
+  /** Flash of a detonation: xy = center in uv, z = strength from 0 to 1. */
+  readonly flash = new Vector3()
+  readonly flashColor = new Vector3(1, 1, 1)
 
   private readonly material: ShaderMaterial
 
@@ -27,6 +38,8 @@ export class SpacetimePass extends Pass {
         inputBuffer: { value: null as Texture | null },
         uLens: { value: this.lens },
         uRipple: { value: this.ripple },
+        uFlash: { value: this.flash },
+        uFlashColor: { value: this.flashColor },
         uAspect: { value: 1 },
       },
       blending: NoBlending,

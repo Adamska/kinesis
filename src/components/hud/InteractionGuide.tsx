@@ -15,7 +15,8 @@ const TRACKING_GUIDE = [
   ['Hold open hand', 'Hand of light'],
   ['Hold a fist 2 s', 'Overload'],
   ['Tilt palm', 'Spin axis'],
-  ['Two hands', 'Twin vortices'],
+  ['Two open hands', 'Ball of fluid'],
+  ['Swing, stop short', 'Throw it'],
   ['Keyboard', 'Press ?'],
 ] as const
 

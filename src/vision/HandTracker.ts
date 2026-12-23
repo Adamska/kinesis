@@ -1,5 +1,6 @@
 import { simulationBridge } from '../store/useSimulationStore'
 import { GestureExtractor } from './GestureExtractor'
+import type { CameraFrame } from './framePixels'
 import { assignHandSlots } from './handSlots'
 import type { LoadStage } from './landmarkProtocol'
 import type { LandmarkWorker } from './LandmarkWorker'
@@ -17,8 +18,14 @@ const DEFAULT_ASPECT = 4 / 3
 function openCamera(): Promise<MediaStream> {
   return navigator.mediaDevices.getUserMedia({
     audio: false,
+    // The detector works at a lower resolution than this, so larger frames gain nothing.
     video: { facingMode: 'user', width: { ideal: 640 }, height: { ideal: 480 }, frameRate: { ideal: 60 } },
   })
+}
+
+/** The video's current frame. A VideoFrame gives access to its pixels without the GPU. */
+async function grabFrame(video: HTMLVideoElement): Promise<CameraFrame> {
+  return 'VideoFrame' in window ? new VideoFrame(video) : createImageBitmap(video)
 }
 
 /**
@@ -42,6 +49,9 @@ export class HandTracker {
   private frameCallbacksSeen = false
   private frameReady = false
   private lastVideoTime = -1
+  /** When the pending frame was shown, and when the one being detected was. */
+  private frameAt = 0
+  private sentAt = 0
 
   constructor(worker: LandmarkWorker, events: TrackerEvents) {
     this.worker = worker
@@ -73,7 +83,7 @@ export class HandTracker {
     this.video.srcObject = this.stream
     await this.video.play()
     this.worker.attach(
-      (hands, world, left, inferenceMs) => this.receive(hands, world, left, inferenceMs),
+      (hands, left, inferenceMs) => this.receive(hands, left, inferenceMs),
       (error) => this.events.onFailure(error),
     )
     this.startSampling()
@@ -104,6 +114,7 @@ export class HandTracker {
         if (this.disposed) return
         this.frameCallbacksSeen = true
         this.frameReady = true
+        this.frameAt = performance.now()
         video.requestVideoFrameCallback(onFrame)
         this.capture()
       }
@@ -120,6 +131,7 @@ export class HandTracker {
     if (this.video.currentTime === this.lastVideoTime) return
     this.lastVideoTime = this.video.currentTime
     this.frameReady = true
+    this.frameAt = performance.now()
     this.capture()
   }
 
@@ -130,11 +142,12 @@ export class HandTracker {
     if (document.hidden || this.awaitingResult || !this.frameReady || !decoded) return
     this.frameReady = false
     this.awaitingResult = true
+    this.sentAt = this.frameAt
 
-    createImageBitmap(video).then(
-      (bitmap) => {
-        if (this.disposed) bitmap.close()
-        else this.worker.detect(bitmap)
+    grabFrame(video).then(
+      (frame) => {
+        if (this.disposed) frame.close()
+        else this.worker.detect(frame)
       },
       () => {
         this.awaitingResult = false
@@ -142,7 +155,7 @@ export class HandTracker {
     )
   }
 
-  private receive(hands: Float32Array[], world: Float32Array[], left: boolean[], inferenceMs: number): void {
+  private receive(hands: Float32Array[], left: boolean[], inferenceMs: number): void {
     this.awaitingResult = false
     if (this.disposed) return
     const telemetry = simulationBridge.telemetry
@@ -151,7 +164,7 @@ export class HandTracker {
     const now = performance.now()
     assignHandSlots(hands, simulationBridge.hands).forEach((landmarks, slot) => {
       const index = landmarks ? hands.indexOf(landmarks) : -1
-      this.gestures[slot].update(landmarks, world[index] ?? null, left[index] ?? false, aspect, now)
+      this.gestures[slot].update(landmarks, left[index] ?? false, aspect, now, this.sentAt)
     })
     // A frame that was decoded while the worker was busy is sent right away.
     this.capture()

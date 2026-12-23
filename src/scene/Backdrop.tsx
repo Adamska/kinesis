@@ -38,6 +38,7 @@ export function Backdrop() {
         uVoid: { value: new Vector3(VOID.r, VOID.g, VOID.b) },
         uTint: { value: ambience(PALETTES[useSimulationStore.getState().palette], new Vector3()) },
         uAspect: { value: 1 },
+        uHorizon: { value: PALETTES[useSimulationStore.getState().palette].look.horizon },
       },
       depthTest: false,
       depthWrite: false,
@@ -59,8 +60,10 @@ export function Backdrop() {
   useFrame((state, delta) => {
     const uniforms = mesh.material.uniforms
     uniforms.uAspect.value = state.size.width / Math.max(state.size.height, 1)
-    ambience(PALETTES[useSimulationStore.getState().palette], target)
-    uniforms.uTint.value.lerp(target, 1 - Math.exp(-delta * BLEND_RATE))
+    const world = PALETTES[useSimulationStore.getState().palette]
+    const blend = 1 - Math.exp(-delta * BLEND_RATE)
+    uniforms.uTint.value.lerp(ambience(world, target), blend)
+    uniforms.uHorizon.value += (world.look.horizon - uniforms.uHorizon.value) * blend
   })
 
   return <primitive object={mesh} />

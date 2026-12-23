@@ -1,3 +1,4 @@
+import { soundAlongWithTracking } from '../audio/audioSession'
 import { useSimulationStore, type VisionStatus } from '../store/useSimulationStore'
 import type { HandTracker } from './HandTracker'
 import type { LandmarkWorker } from './LandmarkWorker'
@@ -63,6 +64,7 @@ export async function enableTracking(): Promise<void> {
     if (token !== generation) return
     tracker?.dispose()
     tracker = null
+    console.error('Hand tracking stopped.', error)
     setVision(classifyFailure(error))
   }
 
@@ -71,7 +73,12 @@ export async function enableTracking(): Promise<void> {
     const [{ HandTracker }, landmarks] = await Promise.all([import('./HandTracker'), preloadTracking()])
     const instance = new HandTracker(landmarks, {
       onStage: (stage) => token === generation && setVisionStage(stage),
-      onFailure: fail,
+      onFailure: (error) => {
+        // The worker does not recover from this, so the next attempt loads a new one.
+        landmarks.terminate()
+        worker = null
+        fail(error)
+      },
     })
     await instance.start()
     if (token !== generation) {
@@ -96,7 +103,10 @@ export function disableTracking(): void {
 export function toggleTracking(): void {
   const { vision } = useSimulationStore.getState()
   if (vision === 'loading' || vision === 'active') disableTracking()
-  else void enableTracking()
+  else {
+    soundAlongWithTracking()
+    void enableTracking()
+  }
 }
 
 /** The live camera element while tracking runs, for previews. */

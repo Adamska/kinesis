@@ -1,6 +1,7 @@
 import { MathUtils, Matrix4, Quaternion, Vector3, type Camera } from 'three'
 import { FORCE_POINT_COUNT } from '../gpgpu/forceField'
 import { MAX_TIME_STEP } from '../gpgpu/SimulationEngine'
+import { STREAM_STEP } from '../gpgpu/handStreams'
 import {
   boneFrame,
   createSurface,
@@ -8,41 +9,64 @@ import {
   loadHandModel,
   type HandBone,
   type HandModel,
+  type HandState,
   type HandSurface,
 } from '../gpgpu/handShape'
 import type { TrackedHand } from '../store/useSimulationStore'
-import { Landmark, LANDMARK_COUNT, LANDMARK_STRIDE } from '../vision/handTopology'
+import { Landmark, LANDMARK_COUNT, MOTION_CURL, MOTION_POSE } from '../vision/handTopology'
 
 // World length of the palm, wrist to middle knuckle. The hand is drawn at a fixed
 // size, slightly larger when it is closer, so it always fits inside the cloud.
 const PALM_LENGTH = 0.8
 const DEPTH_SCALE = 0.2
-// Landmarks are raw detections; smoothing their offsets keeps the surface calm.
-const JOINT_RATE = 18
-// Vertex velocities let settled particles travel with the skin instead of chasing it;
-// they are smoothed so the camera's frame rate does not show through as judder.
-const VELOCITY_RATE = 14
+// Liquid on the hand runs down it under gravity, in stream points per second when the
+// hand is upright, and never quite stops when it lies flat.
+const FLOW_SPEED = 16
+const FLOW_BIAS = 0.25
+// It lags behind the hand's own motion too: share of the palm's speed along the hand
+// that the liquid slips by.
+const FLOW_SLOSH = 0.35
+const FLOW_MAX_SPEED = 45
+const FLOW_RATE = 6
 // MediaPipe tends to report the thumb splayed far out of the palm. Its metacarpal
-// swings only part of the way from the model's rest toward the measured direction,
-// within a limit, so the base of the thumb stays attached instead of tearing away.
-const THUMB_FOLLOW = 0.6
-const THUMB_MAX_SWING = MathUtils.degToRad(35)
-// The model's thumb metacarpal is short, and drawn back toward its rest it reads as a
-// stubby thumb. It is lengthened along its own axis, from the base of the thumb out.
-const THUMB_BASE_STRETCH = 1.3
+// follows the measured direction closely but within a limit from the model's rest, so
+// the base of the thumb stays attached instead of tearing away.
+const THUMB_FOLLOW = 0.9
+const THUMB_MAX_SWING = MathUtils.degToRad(50)
+// Lengthens the thumb metacarpal along its own axis, from the base of the thumb out.
+// The model's joints were placed by MediaPipe itself, so its thumb already has the
+// proportions the landmarks measure and needs no stretch.
+const THUMB_BASE_STRETCH = 1
+
+// Bend of each finger joint from the one before it, knuckle first: how far it goes in a
+// closed fist, and the least and most it can do. A direction the detector gets wrong is
+// brought back within what a hand can do.
+const FIST_BENDS = [82, 98, 55].map(MathUtils.degToRad)
+const LEAST_BENDS = [-25, -4, -6].map(MathUtils.degToRad)
+const MOST_BENDS = [95, 112, 80].map(MathUtils.degToRad)
+// Most a finger leans sideways, as the sine of the angle.
+const MOST_LEAN = 0.4
+
+// Where the thumb lies in a fist, joint by joint: the landmark it moves, the finger
+// segment it heads for, how far along that segment, and how far off it in palm lengths.
+const THUMB_FOLD = [
+  [2, 5, 0.6, 0.54],
+  [3, 6, 0.75, 0.2],
+  [4, 10, 0.9, 0.2],
+] as const
 
 const PALM: HandBone = { from: Landmark.WRIST, to: Landmark.MIDDLE_MCP, thumb: false }
 // Joints carried rigidly by the palm: the wrist, the base of the thumb and the knuckles.
 const PALM_JOINTS = [Landmark.WRIST, 1, Landmark.INDEX_MCP, Landmark.MIDDLE_MCP, 13, Landmark.PINKY_MCP] as const
 const FINGER_KNUCKLES = [Landmark.INDEX_MCP, Landmark.MIDDLE_MCP, 13, Landmark.PINKY_MCP] as const
 
-/** True when the world landmarks were filled in for this frame. */
-function hasDepth(world: Float32Array): boolean {
-  const middle = Landmark.MIDDLE_MCP * LANDMARK_STRIDE
-  return Math.hypot(world[middle] - world[0], world[middle + 1] - world[1], world[middle + 2] - world[2]) > 1e-6
-}
-
 const direction = new Vector3()
+/** Direction the posed palm faces. */
+const facing = new Vector3()
+const inward = new Vector3()
+const sideways = new Vector3()
+const thumbPlace = new Vector3()
+const foldedThumb = new Vector3()
 const restDirection = new Vector3()
 const palmCenter = new Vector3()
 const frame = new Matrix4()
@@ -67,7 +91,7 @@ const identity = new Quaternion()
 export class HandSculptor {
   private model: HandModel | null = null
   private surface: HandSurface | null = null
-  private readonly offsets = Array.from({ length: FORCE_POINT_COUNT }, () => new Float32Array(LANDMARK_COUNT * 3))
+  private readonly flowSpeeds = Array.from({ length: FORCE_POINT_COUNT }, () => FLOW_SPEED)
   private readonly primed: boolean[] = Array.from({ length: FORCE_POINT_COUNT }, () => false)
   private readonly joints = Array.from({ length: LANDMARK_COUNT }, () => new Vector3())
   private readonly measured = Array.from({ length: LANDMARK_COUNT }, () => new Vector3())
@@ -102,37 +126,22 @@ export class HandSculptor {
   update(index: number, hand: TrackedHand, center: Vector3, camera: Camera, dt: number): void {
     const { model, surface } = this
     if (!model || !surface) return
-    // Offsets from the wrist in mirrored view space (x right, y up, z toward the
-    // viewer). Only their directions are used, so their unit does not matter. The
-    // metric world landmarks carry the hand's true depth, which lets it turn to its
-    // edge and its back; the image landmarks, whose depth is flattened, are the
-    // fallback. Image x and depth are normalized by frame width, so the aspect ratio
-    // makes their axes isotropic.
-    const metric = hasDepth(hand.world)
-    const source = metric ? hand.world : hand.landmarks
-    const stretch = metric ? 1 : hand.aspect
-    const at = (landmark: number, axis: number) => source[landmark * LANDMARK_STRIDE + axis]
-    const offsets = this.offsets[index]
     const snap = !this.primed[index]
-    const blend = snap ? 1 : 1 - Math.exp(-dt * JOINT_RATE)
     this.primed[index] = true
-    for (let landmark = 0; landmark < LANDMARK_COUNT; landmark++) {
-      const base = landmark * 3
-      offsets[base] += (-(at(landmark, 0) - at(Landmark.WRIST, 0)) * stretch - offsets[base]) * blend
-      offsets[base + 1] += (-(at(landmark, 1) - at(Landmark.WRIST, 1)) - offsets[base + 1]) * blend
-      offsets[base + 2] += (-(at(landmark, 2) - at(Landmark.WRIST, 2)) * stretch - offsets[base + 2]) * blend
-    }
+    const { motion } = hand
+    const depth = motion[2]
 
     const rest = hand.left ? model.left : model.right
-    const scale = (PALM_LENGTH * (1 + DEPTH_SCALE * hand.depth)) / model.palmLength
+    const scale = (PALM_LENGTH * (1 + DEPTH_SCALE * depth)) / model.palmLength
     const { joints, measured } = this
     for (let landmark = 0; landmark < LANDMARK_COUNT; landmark++) {
-      measured[landmark].fromArray(offsets, landmark * 3).applyQuaternion(camera.quaternion)
+      measured[landmark].fromArray(motion, MOTION_POSE + landmark * 3).applyQuaternion(camera.quaternion)
     }
 
     // Rigid palm: out of the model's palm frame, scaled, into the measured one.
     scaling.makeScale(scale, scale, scale)
     rigid.multiplyMatrices(boneFrame(measured, PALM, frame), scaling).multiply(rest.inverseFrames[model.palmBone])
+    facing.copy(rest.palm).transformDirection(rigid)
     for (const landmark of PALM_JOINTS) joints[landmark].copy(rest.joints[landmark]).applyMatrix4(rigid)
 
     // Thumb: the metacarpal swings part of the way toward its measured direction; the
@@ -148,12 +157,13 @@ export class HandSculptor {
     this.place(rest.joints, 2, 1, scale * THUMB_BASE_STRETCH, correction)
     for (let landmark = 3; landmark <= 4; landmark++) this.place(rest.joints, landmark, landmark - 1, scale, correction)
 
-    // Fingers: each phalanx follows its measured direction from the rigid knuckle.
-    for (const knuckle of FINGER_KNUCKLES) {
-      for (let landmark = knuckle + 1; landmark <= knuckle + 3; landmark++) {
-        this.place(rest.joints, landmark, landmark - 1, scale, identity)
-      }
-    }
+    // Fingers: each phalanx follows its measured direction from the rigid knuckle, as
+    // far as its joint allows.
+    FINGER_KNUCKLES.forEach((knuckle, finger) => {
+      this.bendFinger(rest.joints, knuckle, MathUtils.clamp(motion[MOTION_CURL + finger], 0, 1), scale)
+    })
+
+    this.foldThumb(rest.joints, Math.min(motion[MOTION_CURL], motion[MOTION_CURL + 1]), scale)
 
     // The palm center sits on the force point that follows the hand.
     palmCenter.addVectors(joints[Landmark.WRIST], joints[Landmark.MIDDLE_MCP]).multiplyScalar(0.5)
@@ -169,11 +179,22 @@ export class HandSculptor {
     })
 
     const data = surface.vertices.image.data as Float32Array
-    const motion = surface.velocities.image.data as Float32Array
-    const follow = 1 - Math.exp(-dt * VELOCITY_RATE)
+    const velocities = surface.velocities.image.data as Float32Array
     // Per simulation second: on a slow frame the simulation advances by at most
     // MAX_TIME_STEP, and the particles must still cover the skin's whole displacement.
     const step = Math.min(dt, MAX_TIME_STEP)
+
+    const state = surface.hands[index]
+    joints.forEach((joint, landmark) => {
+      if (snap) state.velocities[landmark].set(0, 0, 0)
+      else state.velocities[landmark].subVectors(joint, state.joints[landmark]).divideScalar(step)
+      state.joints[landmark].copy(joint)
+    })
+    state.palm = scale * model.palmLength
+    state.facing.copy(facing)
+    state.side = hand.left ? -1 : 1
+    this.runLiquid(index, state, step)
+
     const start = index * surface.rows * HAND_VERTEX_WIDTH * 4
     const { boneIndices, boneWeights, vertexCount } = model
     const vertices = rest.vertices
@@ -193,21 +214,97 @@ export class HandSculptor {
         pz += weight * (e[2] * x + e[6] * y + e[10] * z + e[14])
       }
       const texel = start + vertex * 4
-      if (snap) {
-        motion[texel] = 0
-        motion[texel + 1] = 0
-        motion[texel + 2] = 0
-      } else {
-        motion[texel] += ((px - data[texel]) / step - motion[texel]) * follow
-        motion[texel + 1] += ((py - data[texel + 1]) / step - motion[texel + 1]) * follow
-        motion[texel + 2] += ((pz - data[texel + 2]) / step - motion[texel + 2]) * follow
-      }
+      velocities[texel] = snap ? 0 : (px - data[texel]) / step
+      velocities[texel + 1] = snap ? 0 : (py - data[texel + 1]) / step
+      velocities[texel + 2] = snap ? 0 : (pz - data[texel + 2]) / step
       data[texel] = px
       data[texel + 1] = py
       data[texel + 2] = pz
     }
     surface.vertices.needsUpdate = true
     surface.velocities.needsUpdate = true
+  }
+
+  /** Stills a hand that is no longer posed, while its particles let go of it. */
+  rest(index: number): void {
+    const { surface } = this
+    if (!surface) return
+    const block = surface.rows * HAND_VERTEX_WIDTH * 4
+    ;(surface.velocities.image.data as Float32Array).fill(0, index * block, (index + 1) * block)
+    surface.velocities.needsUpdate = true
+    const state = surface.hands[index]
+    for (const velocity of state.velocities) velocity.set(0, 0, 0)
+    state.previousFlow = state.flow
+  }
+
+  /** Advances the liquid along its streams, which run from the fingertips to the wrist. */
+  private runLiquid(index: number, state: HandState, step: number): void {
+    direction.subVectors(state.joints[Landmark.WRIST], state.joints[Landmark.MIDDLE_MCP]).normalize()
+    const pull = MathUtils.clamp(-direction.y + FLOW_BIAS, -1, 1) * FLOW_SPEED
+    const slosh = (state.velocities[Landmark.MIDDLE_MCP].dot(direction) * FLOW_SLOSH) / (STREAM_STEP * state.palm)
+    const target = MathUtils.clamp(pull - slosh, -FLOW_MAX_SPEED, FLOW_MAX_SPEED)
+    this.flowSpeeds[index] += (target - this.flowSpeeds[index]) * (1 - Math.exp(-step * FLOW_RATE))
+    state.previousFlow = state.flow
+    state.flow += this.flowSpeeds[index] * step
+  }
+
+  /**
+   * Poses a finger as a chain of hinges. Each measured direction is split into a bend
+   * toward the palm, held within the joint's range, and a lean to the side. As `curl`
+   * rises to 1 both give way to those of a closed fist, whatever the detector reports.
+   */
+  private bendFinger(restJoints: readonly Vector3[], knuckle: number, curl: number, scale: number): void {
+    this.restDirection(restJoints, knuckle, knuckle + 1)
+    inward.copy(facing)
+    inward.addScaledVector(restDirection, -inward.dot(restDirection)).normalize()
+    sideways.crossVectors(restDirection, inward)
+    let bend = 0
+    let fist = 0
+    for (let joint = 0; joint < 3; joint++) {
+      const landmark = knuckle + joint + 1
+      let next = bend
+      let lean = 0
+      if (this.measuredDirection(landmark - 1, landmark)) {
+        next = Math.atan2(direction.dot(inward), direction.dot(restDirection))
+        // A bend builds up over the joints past half a turn, but never far backward.
+        if (next < -Math.PI / 3) next += 2 * Math.PI
+        lean = MathUtils.clamp(direction.dot(sideways), -MOST_LEAN, MOST_LEAN)
+      }
+      next = MathUtils.clamp(next, bend + LEAST_BENDS[joint], bend + MOST_BENDS[joint])
+      fist += FIST_BENDS[joint]
+      bend = MathUtils.lerp(next, fist, curl)
+      lean *= 1 - curl
+      const flat = Math.sqrt(1 - lean * lean)
+      direction
+        .copy(restDirection)
+        .multiplyScalar(Math.cos(bend) * flat)
+        .addScaledVector(inward, Math.sin(bend) * flat)
+        .addScaledVector(sideways, lean)
+      const length = scale * restJoints[landmark].distanceTo(restJoints[landmark - 1])
+      this.joints[landmark].copy(this.joints[landmark - 1]).addScaledVector(direction, length)
+    }
+  }
+
+  /**
+   * Lays the thumb across the fingers as `curl`, that of the index and the middle finger,
+   * rises to 1. In a fist the detector guesses where the thumb is, often inside a finger.
+   */
+  private foldThumb(restJoints: readonly Vector3[], curl: number, scale: number): void {
+    const fold = MathUtils.smoothstep(curl, 0, 1)
+    if (fold === 0) return
+    const { joints } = this
+    const palm = scale * restJoints[Landmark.WRIST].distanceTo(restJoints[Landmark.MIDDLE_MCP])
+    THUMB_FOLD.forEach(([landmark, over, along, lift]) => {
+      const length = scale * restJoints[landmark].distanceTo(restJoints[landmark - 1])
+      const measured = direction.subVectors(joints[landmark], joints[landmark - 1]).normalize()
+      thumbPlace.lerpVectors(joints[over], joints[over + 1], along).addScaledVector(facing, lift * palm)
+      thumbPlace.sub(joints[landmark - 1]).normalize()
+      measured.lerp(thumbPlace, fold).normalize()
+      foldedThumb.copy(joints[landmark - 1]).addScaledVector(measured, length)
+      // The joints further out come along, so each keeps its own direction until its turn.
+      thumbPlace.subVectors(foldedThumb, joints[landmark])
+      for (let tip = landmark; tip <= Landmark.THUMB_TIP; tip++) joints[tip].add(thumbPlace)
+    })
   }
 
   /** Unit direction of the measured segment into `direction`; false when degenerate. */

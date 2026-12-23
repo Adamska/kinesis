@@ -1,8 +1,9 @@
 import { DataTexture, FloatType, Matrix4, NearestFilter, RGBAFormat, Vector3, type SkinnedMesh } from 'three'
 import handModelUrl from '../assets/hand/right.glb?url'
 import { FORCE_POINT_COUNT } from './forceField'
+import { HAND_STREAM_STEPS, HAND_STREAMS, traceStreams } from './handStreams'
 import { mulberry32 } from './random'
-import { Landmark } from '../vision/handTopology'
+import { Landmark, LANDMARK_COUNT } from '../vision/handTopology'
 
 /** Width of the skinned vertex texture; each hand fills a block of rows. */
 export const HAND_VERTEX_WIDTH = 128
@@ -67,6 +68,8 @@ export interface HandRest {
   joints: Vector3[]
   /** Inverse rest frame of each bone. */
   inverseFrames: Matrix4[]
+  /** Unit direction the palm faces. */
+  palm: Vector3
 }
 
 export interface HandModel {
@@ -88,14 +91,33 @@ export interface HandModel {
 /**
  * World-space surface of each hand as the velocity pass reads it. `vertices` holds
  * the skinned vertex positions, `rows` rows per force point, and `velocities` their
- * smoothed velocities in the same layout; `samples` holds area-weighted triangle
- * picks, the three vertex indices of each in rgb.
+ * velocities in the same layout; `samples` holds area-weighted triangle picks, the
+ * three vertex indices of each in rgb and the triangle's own in a; `streams` holds the
+ * paths liquid takes over the skin. `hands` is the rest of each hand's posed state.
  */
 export interface HandSurface {
   vertices: DataTexture
   velocities: DataTexture
   rows: number
   samples: DataTexture
+  streams: DataTexture
+  hands: HandState[]
+}
+
+export interface HandState {
+  /** Posed joints in world space, in the MediaPipe landmark order. */
+  joints: Vector3[]
+  /** Velocity of each joint, in world units per simulation second. */
+  velocities: Vector3[]
+  /** World length of the palm, wrist to middle knuckle. */
+  palm: number
+  /** Unit direction the palm faces, in world space. */
+  facing: Vector3
+  /** 1 when posed from the right-hand model, -1 from the mirrored left one. */
+  side: number
+  /** How far the liquid has run along its streams, now and one step ago. */
+  flow: number
+  previousFlow: number
 }
 
 const axisX = new Vector3()
@@ -122,9 +144,14 @@ export function boneFrame(joints: readonly Vector3[], bone: HandBone, out: Matri
   return out.makeBasis(axisX, axisY, axisZ).setPosition(joints[bone.from])
 }
 
-function createRest(vertices: Float32Array, joints: Vector3[], bones: HandBone[]): HandRest {
+function createRest(vertices: Float32Array, joints: Vector3[], bones: HandBone[], left: boolean): HandRest {
   const inverseFrames = bones.map((bone) => boneFrame(joints, bone, new Matrix4()).invert())
-  return { vertices, joints, inverseFrames }
+  // Read off the joints, so it holds whichever way the model file is laid out.
+  toIndex.subVectors(joints[Landmark.INDEX_MCP], joints[Landmark.WRIST])
+  toPinky.subVectors(joints[Landmark.PINKY_MCP], joints[Landmark.WRIST])
+  const palm = new Vector3().crossVectors(toIndex, toPinky).normalize()
+  if (left) palm.negate()
+  return { vertices, joints, inverseFrames, palm }
 }
 
 /** Mirrors a rest pose across its x axis, turning the right hand into a left one. */
@@ -135,6 +162,7 @@ function mirror(vertices: Float32Array, joints: Vector3[], bones: HandBone[]): H
     mirrored,
     joints.map((joint) => new Vector3(-joint.x, joint.y, joint.z)),
     bones,
+    true,
   )
 }
 
@@ -189,7 +217,7 @@ export function loadHandModel(): Promise<HandModel> {
       for (let slot = 0; slot < 4; slot++) boneWeights[vertex * 4 + slot] /= total || 1
     }
 
-    const right = createRest(vertices, joints, bones)
+    const right = createRest(vertices, joints, bones, false)
     const model: HandModel = {
       vertexCount,
       bones,
@@ -256,6 +284,7 @@ export function createSurface(model: HandModel): HandSurface {
     samples[sample * 4] = triangles[low * 3]
     samples[sample * 4 + 1] = triangles[low * 3 + 1]
     samples[sample * 4 + 2] = triangles[low * 3 + 2]
+    samples[sample * 4 + 3] = low
   }
 
   const rows = Math.ceil(model.vertexCount / HAND_VERTEX_WIDTH)
@@ -270,5 +299,15 @@ export function createSurface(model: HandModel): HandSurface {
     velocities: vertexTexture(),
     rows,
     samples: createFloatTexture(samples, HAND_SAMPLE_SIZE, HAND_SAMPLE_SIZE),
+    streams: createFloatTexture(traceStreams(model, samples), HAND_STREAM_STEPS * 2, HAND_STREAMS),
+    hands: Array.from({ length: FORCE_POINT_COUNT }, () => ({
+      joints: Array.from({ length: LANDMARK_COUNT }, () => new Vector3()),
+      velocities: Array.from({ length: LANDMARK_COUNT }, () => new Vector3()),
+      palm: 1,
+      facing: new Vector3(0, 0, 1),
+      side: 1,
+      flow: 0,
+      previousFlow: 0,
+    })),
   }
 }

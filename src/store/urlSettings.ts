@@ -1,4 +1,4 @@
-import { DEFAULT_PALETTE, PALETTE_IDS, type PaletteId } from '../config/palettes'
+import { DEFAULT_PALETTE, resolvePalette, type PaletteId } from '../config/palettes'
 import { detectDensity, isDensity, type DensityId } from '../config/density'
 import { clampTurbulence, DEFAULT_TURBULENCE } from '../config/settings'
 
@@ -12,17 +12,15 @@ export interface SharedSettings {
 // The detected budget is the default, so it is never written into a shared link.
 const detectedDensity = detectDensity()
 
-const isPalette = (value: string | null): value is PaletteId => PALETTE_IDS.some((id) => id === value)
-
 /** Reads shared settings from the query string, ignoring anything malformed. */
 export function readUrlSettings(): SharedSettings {
   const params = new URLSearchParams(window.location.search)
-  const palette = params.get('palette')
+  const palette = resolvePalette(params.get('palette'))
   const turbulence = Number.parseFloat(params.get('turbulence') ?? '')
   const density = params.get('particles')
   return {
     density: isDensity(density) ? density : detectedDensity,
-    palette: isPalette(palette) ? palette : DEFAULT_PALETTE,
+    palette: palette ?? DEFAULT_PALETTE,
     turbulence: Number.isFinite(turbulence) ? clampTurbulence(turbulence) : DEFAULT_TURBULENCE,
   }
 }

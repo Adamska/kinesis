@@ -3,6 +3,9 @@ uniform sampler2D inputBuffer;
 uniform vec4 uLens[FORCE_COUNT];
 // Ripple: xy = center in uv, z = radius of the blast front, w = amplitude.
 uniform vec4 uRipple[FORCE_COUNT];
+// Flash of a detonation: xy = center in uv, z = strength from 0 to 1.
+uniform vec3 uFlash;
+uniform vec3 uFlashColor;
 uniform float uAspect;
 
 varying vec2 vUv;
@@ -10,6 +13,13 @@ varying vec2 vUv;
 const float RIPPLE_WIDTH = 0.035;
 const float RIPPLE_SHIFT = 0.018;
 const float CHROMA_SHIFT = 0.006;
+// Radiance of a detonation's flash at full strength: a white-hot core, the glare
+// around it, a streak across the frame as an anamorphic lens draws one, and a lift
+// of the whole image.
+const float FLASH_CORE = 5.0;
+const float FLASH_GLARE = 0.5;
+const float FLASH_STREAK = 1.5;
+const float FLASH_LIFT = 0.03;
 
 void main() {
   // Distances are measured in units of screen height so circles stay circular.
@@ -44,5 +54,14 @@ void main() {
   vec4 center = texture2D(inputBuffer, source);
   float red = texture2D(inputBuffer, source + split).r;
   float blue = texture2D(inputBuffer, source - split).b;
-  gl_FragColor = vec4(vec3(red, center.g, blue) * shade, center.a);
+  vec3 color = vec3(red, center.g, blue) * shade;
+
+  vec2 f = (vUv - uFlash.xy) * aspect;
+  float f2 = dot(f, f);
+  // The core fades first and the glare last, so the flash closes in on itself.
+  float glare = FLASH_CORE * uFlash.z * uFlash.z * exp(-f2 / 0.012)
+    + FLASH_GLARE * uFlash.z * exp(-f2 / 0.22)
+    + FLASH_STREAK * uFlash.z * uFlash.z * exp(-f.y * f.y / 0.0009 - f.x * f.x / 0.7)
+    + FLASH_LIFT * uFlash.z;
+  gl_FragColor = vec4(color + uFlashColor * glare, center.a);
 }

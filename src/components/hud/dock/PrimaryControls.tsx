@@ -22,7 +22,7 @@ const PALETTE_OPTIONS = PALETTE_IDS.map((id) => ({
 export function PaletteSwitch() {
   const palette = useSimulationStore((state) => state.palette)
   const setPalette = useSimulationStore((state) => state.setPalette)
-  return <OptionGroup label="Color palette" options={PALETTE_OPTIONS} value={palette} onChange={setPalette} />
+  return <OptionGroup label="World" options={PALETTE_OPTIONS} value={palette} onChange={setPalette} />
 }
 
 export function TurbulenceControl() {
@@ -46,7 +46,8 @@ export function TurbulenceControl() {
   )
 }
 
-export function TrackingPill() {
+/** `prominent` is the pill on its own, as the invitation shown while the dock is away. */
+export function TrackingPill({ prominent = false }: { prominent?: boolean }) {
   const vision = useSimulationStore((state) => state.vision)
   const engaged = vision === 'active' || vision === 'loading'
 
@@ -58,10 +59,14 @@ export function TrackingPill() {
       // Intent to click is a good moment to start the model download.
       onPointerEnter={() => void preloadTracking()}
       onFocus={() => void preloadTracking()}
-      className={`flex h-7 cursor-pointer items-center gap-2 rounded-full border px-3.5 uppercase transition-colors duration-200 ${
+      className={`flex cursor-pointer items-center gap-2 rounded-full border uppercase transition-colors duration-200 ${
+        prominent ? 'h-10 bg-void/55 px-6 text-[11px] backdrop-blur-md' : 'h-7 px-3.5'
+      } ${
         engaged
           ? 'border-signal/60 text-signal hover:border-signal'
-          : 'border-white/25 text-white/75 hover:border-white/60 hover:text-white'
+          : prominent
+            ? 'border-signal/55 text-white hover:border-signal'
+            : 'border-white/25 text-white/75 hover:border-white/60 hover:text-white'
       }`}
     >
       {engaged && <span className={`size-1 rounded-full bg-signal ${vision === 'loading' ? 'animate-pulse' : ''}`} />}

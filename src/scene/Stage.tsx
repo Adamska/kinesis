@@ -5,6 +5,7 @@ import { useSimulationStore } from '../store/useSimulationStore'
 import { AdaptiveResolution, MAX_PIXEL_RATIO } from './AdaptiveResolution'
 import { Backdrop } from './Backdrop'
 import { CameraRig } from './CameraRig'
+import { EnergyArcs } from './EnergyArcs'
 import { ForceReticles } from './ForceReticles'
 import { ParticleField } from './ParticleField'
 import { PostProcessingStack } from './PostProcessingStack'
@@ -29,6 +30,7 @@ export function Stage() {
       <Backdrop />
       {/* A new budget rebuilds the simulation from scratch, so the field is keyed by it. */}
       <ParticleField key={size} size={size} />
+      <EnergyArcs />
       <ForceReticles />
       <PostProcessingStack />
       <AdaptiveResolution />

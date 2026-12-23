@@ -1,9 +1,9 @@
 import { simulationBridge } from '../store/useSimulationStore'
+import type { CameraFrame } from './framePixels'
 import type { LoadStage, WorkerRequest, WorkerResponse } from './landmarkProtocol'
 
 export type ResultListener = (
   hands: Float32Array[],
-  world: Float32Array[],
   left: boolean[],
   inferenceMs: number,
 ) => void
@@ -36,7 +36,7 @@ export class LandmarkWorker {
         } else if (data.type === 'progress') simulationBridge.telemetry.downloadedBytes = data.bytes
         else if (data.type === 'ready') resolve()
         else if (data.type === 'error') reject(new Error(data.message))
-        else this.resultListener?.(data.hands, data.world, data.left, data.inferenceMs)
+        else this.resultListener?.(data.hands, data.left, data.inferenceMs)
       }
     })
     // Rejections are delivered to whoever awaits `ready`; an unobserved preload
@@ -56,8 +56,8 @@ export class LandmarkWorker {
     this.failureListener = onFailure
   }
 
-  detect(bitmap: ImageBitmap): void {
-    this.send({ type: 'frame', bitmap }, [bitmap])
+  detect(frame: CameraFrame): void {
+    this.send({ type: 'frame', frame }, [frame])
   }
 
   terminate(): void {

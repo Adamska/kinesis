@@ -1,4 +1,4 @@
-import { useRef, useState } from 'react'
+import { useRef } from 'react'
 import { simulationBridge, useSimulationStore } from '../../store/useSimulationStore'
 import type { TrackerStage } from '../../vision/HandTracker'
 import { disableTracking } from '../../vision/trackingSession'
@@ -79,25 +79,6 @@ function LoadingPanel() {
   )
 }
 
-function AwaitingHandPanel() {
-  const [acquired, setAcquired] = useState(false)
-
-  useTicker(() => {
-    if (simulationBridge.hands.some((hand) => hand.visible)) setAcquired(true)
-  }, 150)
-
-  if (acquired) return null
-  return (
-    <section role="status" aria-live="polite" className={`${frame} border-signal/40 px-4 py-4`}>
-      <p className="text-[12px] text-signal">Tracking online</p>
-      <p className="mt-2 leading-relaxed text-white/60 normal-case tracking-[0.04em]">
-        Raise one or both hands in front of the camera. Move to drag the fluid, pinch thumb and index to
-        gather it, tilt your palm to turn the vortex, then open your fingers to release a shockwave.
-      </p>
-    </section>
-  )
-}
-
 function FailurePanel({ kind }: { kind: keyof typeof FAILURES }) {
   return (
     <section role="alert" className={`${frame} pointer-events-auto border-white/30 px-4 py-4`}>
@@ -114,12 +95,14 @@ function FailurePanel({ kind }: { kind: keyof typeof FAILURES }) {
   )
 }
 
-/** Centered status for the webcam session: startup progress, first-use guidance and failures. */
+/**
+ * Centered status for the webcam session: startup progress and failures. Once it runs,
+ * the ghost hand takes over and shows what to do (see GestureCoach.tsx).
+ */
 export function VisionStatusPanel() {
   const vision = useSimulationStore((state) => state.vision)
 
-  if (vision === 'idle') return null
+  if (vision === 'idle' || vision === 'active') return null
   if (vision === 'loading') return <LoadingPanel />
-  if (vision === 'active') return <AwaitingHandPanel />
   return <FailurePanel kind={vision} />
 }

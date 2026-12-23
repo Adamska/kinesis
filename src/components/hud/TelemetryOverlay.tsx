@@ -1,5 +1,6 @@
 import { useRef, type ReactNode } from 'react'
 import { DENSITIES } from '../../config/density'
+import { quality } from '../../config/quality'
 import { simulationBridge, useSimulationStore } from '../../store/useSimulationStore'
 import { useTicker } from './useTicker'
 
@@ -14,10 +15,27 @@ function Readout({ label, children }: { label: string; children: ReactNode }) {
   )
 }
 
+/** The name of the piece; the subtitle is for those who asked for the details. */
+export function Title({ expert }: { expert: boolean }) {
+  return (
+    <h1 className="w-fit border border-hairline bg-void/60 px-3 py-2 text-[11px] font-medium text-white/90 backdrop-blur-sm">
+      Kinesis
+      {expert && (
+        <>
+          {' '}
+          <span className="text-white/35">//</span> GPGPU Fluid Lab
+        </>
+      )}
+    </h1>
+  )
+}
+
+/** Readouts for expert mode: the size of the simulation and how it is running. */
 export function TelemetryOverlay() {
   const { size } = DENSITIES[useSimulationStore((state) => state.density)]
   const fpsRef = useRef<HTMLSpanElement>(null)
   const latencyRef = useRef<HTMLSpanElement>(null)
+  const qualityRef = useRef<HTMLSpanElement>(null)
 
   useTicker(() => {
     const { fps, inferenceMs } = simulationBridge.telemetry
@@ -25,14 +43,11 @@ export function TelemetryOverlay() {
     if (latencyRef.current) {
       latencyRef.current.textContent = inferenceMs > 0 ? `${inferenceMs.toFixed(1)} ms` : 'standby'
     }
+    if (qualityRef.current) qualityRef.current.textContent = quality.level
   }, REFRESH_INTERVAL_MS)
 
   return (
-    <section className="w-60 text-[10px] uppercase tracking-[0.16em]">
-      <h1 className="border border-hairline bg-void/60 px-3 py-2 text-[11px] font-medium text-white/90 backdrop-blur-sm">
-        Kinesis <span className="text-white/35">//</span> GPGPU Fluid Lab
-      </h1>
-      <dl className="mt-3 px-3">
+    <dl className="mt-3 px-3">
         <Readout label="Particles">{(size * size).toLocaleString('en-US')}</Readout>
         <Readout label="State grid">
           {size} x {size} f16
@@ -43,7 +58,9 @@ export function TelemetryOverlay() {
         <Readout label="Vision">
           <span ref={latencyRef}>standby</span>
         </Readout>
-      </dl>
-    </section>
+        <Readout label="Quality">
+          <span ref={qualityRef}>{quality.level}</span>
+        </Readout>
+    </dl>
   )
 }

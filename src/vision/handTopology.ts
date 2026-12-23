@@ -3,6 +3,15 @@ export const LANDMARK_COUNT = 21
 export const LANDMARK_STRIDE = 3
 export const MAX_HANDS = 2
 
+/**
+ * Layout of a hand's motion vector (see HandPath): palm x and y in the view, depth,
+ * then the 21 landmarks as xyz offsets from the wrist in mirrored view space, then how
+ * far each finger, index to pinky, is closed into a fist.
+ */
+export const MOTION_POSE = 3
+export const MOTION_CURL = MOTION_POSE + LANDMARK_COUNT * 3
+export const MOTION_SIZE = MOTION_CURL + 4
+
 export const Landmark = {
   WRIST: 0,
   THUMB_TIP: 4,

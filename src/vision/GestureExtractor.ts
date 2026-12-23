@@ -1,11 +1,33 @@
 import { MathUtils, Vector3 } from 'three'
 import type { TrackedHand } from '../store/useSimulationStore'
-import { Landmark, LANDMARK_STRIDE } from './handTopology'
+import { FINGERTIPS, Landmark, LANDMARK_COUNT, LANDMARK_STRIDE, MOTION_CURL, MOTION_POSE, MOTION_SIZE } from './handTopology'
 import { OneEuroFilter } from './OneEuroFilter'
 
 const REACH_GAIN = 1.4
 const PINCH_RATE = 16
-const LOST_GRACE_MS = 280
+const LOST_GRACE_MS = 700
+// A sculpted hand found again within this long takes its shape back at once, without
+// having to be held open and still a second time.
+const SCULPT_RESUME_MS = 4000
+// One Euro tuning of the pose, in palm lengths: [min cutoff, beta, derivative cutoff].
+// Measured on a still hand, the detector's depth is about four times noisier than its
+// image plane, so depth is held steadier.
+const POSE_PLANE = [2, 6, 3] as const
+const POSE_DEPTH = [1, 4, 2] as const
+
+// In a fist the detector cannot see where the fingers go: on a rigid closed fist it lets
+// the reach of the index drift between 0.9 and 1.5 palm lengths, as if it were raised.
+// Once the hand is clearly closed it therefore counts as a fist until it clearly opens,
+// going by its three least extended fingers. In a fist, only a finger that is really held
+// out (1.85 for the index) is drawn that way.
+const FIST_LOCK = 1.15
+const FIST_UNLOCK = 1.5
+const CURL_FREE = [0.95, 1.2] as const
+const CURL_LOCKED = [1.55, 1.72] as const
+const CURL_CLOSE_RATE = 16
+const CURL_OPEN_RATE = 12
+// The pinky is shorter than the others by this much, for the thresholds above.
+const FINGER_REACH = [1, 1, 1, 0.9] as const
 
 const PINCH_CLOSED = 0.22
 const PINCH_OPEN = 0.6
@@ -29,19 +51,19 @@ const BURST_WINDOW_MS = 400
 const BURST_COOLDOWN_MS = 650
 const NORMAL_RATE = 10
 
-// Sculpt: every finger out, the thumb spread away from the index, held still. It
-// engages only from a clearly open, steady hand; from then on the hand can move and
+// Sculpt: every finger out, the thumb spread away from the index. It
+// engages from an open hand that is not sweeping fast; from then on the hand can move and
 // relax freely. Closing it into a fist charges an overload that explodes after
 // OVERLOAD_MS; opening it again before then cancels the charge and keeps the hand.
 // Closed and open have separate thresholds, and a reopening must last REOPEN_MS, so
 // a frame folded by motion blur neither starts nor cancels a charge on its own.
 const OPEN_SPREAD_FROM = 1.42
 const OPEN_SPREAD_TO = 1.58
-const THUMB_OUT_FROM = 0.45
-const THUMB_OUT_TO = 0.65
-const SCULPT_ENGAGE_POSE = 0.8
-const SCULPT_ENGAGE_SPEED = 0.35
-const SCULPT_HOLD_MS = 450
+const THUMB_OUT_FROM = 0.3
+const THUMB_OUT_TO = 0.5
+const SCULPT_ENGAGE_POSE = 0.6
+const SCULPT_ENGAGE_SPEED = 1.2
+const SCULPT_HOLD_MS = 200
 const FIST_SPREAD = 1.3
 const REOPEN_SPREAD = 1.45
 const OVERLOAD_MS = 2000
@@ -61,6 +83,17 @@ export class GestureExtractor {
   private readonly x = new OneEuroFilter(1.5, 10, 3)
   private readonly y = new OneEuroFilter(1.5, 10, 3)
   private readonly depth = new OneEuroFilter(0.5, 0.5)
+  private readonly pose = Array.from(
+    { length: LANDMARK_COUNT * 3 },
+    (_, component) => {
+      const [minCutoff, beta, derivativeCutoff] = component % 3 === 2 ? POSE_DEPTH : POSE_PLANE
+      return new OneEuroFilter(minCutoff, beta, derivativeCutoff)
+    },
+  )
+  private readonly curls = [0, 0, 0, 0]
+  private fistLocked = false
+  private readonly motion = new Float64Array(MOTION_SIZE)
+  private sculptLostAt = Number.NEGATIVE_INFINITY
   private lastSampleAt = 0
   private pinchedSince = Number.NEGATIVE_INFINITY
   private armedUntil = Number.NEGATIVE_INFINITY
@@ -74,7 +107,14 @@ export class GestureExtractor {
     this.hand = hand
   }
 
-  update(landmarks: Float32Array | null, world: Float32Array | null, left: boolean, aspect: number, now: number): void {
+  /** `now` is when the detection arrived, `shownAt` when its camera frame was shown. */
+  update(
+    landmarks: Float32Array | null,
+    left: boolean,
+    aspect: number,
+    now: number,
+    shownAt = now,
+  ): void {
     const hand = this.hand
     if (!landmarks) {
       // Motion blur drops detection for a frame or two during fast moves. Holding the
@@ -83,10 +123,13 @@ export class GestureExtractor {
       return
     }
 
-    // Landmarks are normalized per axis; scaling x by the aspect ratio makes image-plane
-    // distances isotropic. Dividing by palm length makes every metric distance-invariant.
+    // Image x and depth are normalized by frame width and y by frame height; scaling x
+    // and depth by the aspect ratio makes distances isotropic. They are measured in 3D, so
+    // turning or tilting the hand does not change them, and divided by the palm length,
+    // which makes every metric independent of the distance from the camera.
     const at = (index: number, axis: number) => landmarks[index * LANDMARK_STRIDE + axis]
-    const span = (a: number, b: number) => Math.hypot((at(a, 0) - at(b, 0)) * aspect, at(a, 1) - at(b, 1))
+    const span = (a: number, b: number) =>
+      Math.hypot((at(a, 0) - at(b, 0)) * aspect, at(a, 1) - at(b, 1), (at(a, 2) - at(b, 2)) * aspect)
 
     const palm = Math.max(span(Landmark.WRIST, Landmark.MIDDLE_MCP), 1e-4)
     const pinchGap = span(Landmark.THUMB_TIP, Landmark.INDEX_TIP) / palm
@@ -121,7 +164,7 @@ export class GestureExtractor {
     const depth = MathUtils.clamp(MathUtils.mapLinear(palm, FAR_PALM, NEAR_PALM, -1, 1), -1, 1)
 
     // A hand that reappears after a real loss snaps into place: dt = 0 re-primes the filters.
-    const dt = hand.visible ? Math.min((now - this.lastSampleAt) / 1000, 0.1) : 0
+    const dt = hand.visible ? Math.min(Math.max((shownAt - this.lastSampleAt) / 1000, 1e-3), 0.1) : 0
     const previousX = hand.x
     const previousY = hand.y
     hand.x = this.x.filter(x, dt)
@@ -131,9 +174,17 @@ export class GestureExtractor {
     const blend = dt > 0 ? 1 - Math.exp(-dt * VELOCITY_RATE) : 0
     hand.vx = dt > 0 ? hand.vx + ((hand.x - previousX) / dt - hand.vx) * blend : 0
     hand.vy = dt > 0 ? hand.vy + ((hand.y - previousY) / dt - hand.vy) * blend : 0
-    if (dt === 0) hand.path.reset()
-    hand.path.push(now, hand.x, hand.y)
     hand.depth = this.depth.filter(depth, dt)
+    this.motion[0] = hand.x
+    this.motion[1] = hand.y
+    this.motion[2] = hand.depth
+    this.updatePose(landmarks, palm, aspect, dt)
+    this.updateCurls(
+      FINGERTIPS.slice(1).map((tip, finger) => span(Landmark.WRIST, tip) / palm / FINGER_REACH[finger]),
+      dt,
+    )
+    if (dt === 0) hand.path.reset()
+    hand.path.push(shownAt, this.motion, now)
     // Relaxed fingers often sit partly closed; a dead zone keeps them from opening a
     // weak gravity well the user never asked for.
     const strength = MathUtils.smoothstep(pinch, PINCH_DEAD_ZONE, PINCH_FULL)
@@ -145,12 +196,40 @@ export class GestureExtractor {
     this.updateHandedness(left, dt === 0)
     this.updatePalmNormal(at, aspect, dt)
     hand.landmarks.set(landmarks)
-    if (world) hand.world.set(world)
-    else hand.world.fill(0)
     hand.aspect = aspect
     hand.visible = true
     hand.seenAt = now
-    this.lastSampleAt = now
+    this.lastSampleAt = shownAt
+  }
+
+  /**
+   * Filters the hand's shape into the motion vector: offsets from the wrist in mirrored
+   * view space (x right, y up, z toward the viewer), in palm lengths. MediaPipe's metric
+   * world landmarks are not used: against renders of a known hand their palm is off by
+   * twice the angle of the image landmarks, and on a hand seen edge-on it flips back and
+   * forth between the front and the back.
+   */
+  private updatePose(landmarks: Float32Array, palm: number, aspect: number, dt: number): void {
+    for (let component = 0; component < LANDMARK_COUNT * 3; component++) {
+      const axis = component % 3
+      const offset = (landmarks[axis] - landmarks[component]) * (axis === 1 ? 1 : aspect)
+      this.motion[MOTION_POSE + component] = this.pose[component].filter(offset / palm, dt)
+    }
+  }
+
+  /** How far each finger is closed into a fist, given how far its tip reaches. */
+  private updateCurls(reaches: number[], dt: number): void {
+    const least = (reaches.reduce((sum, reach) => sum + reach, 0) - Math.max(...reaches)) / 3
+    if (dt === 0) this.fistLocked = false
+    if (least < FIST_LOCK) this.fistLocked = true
+    else if (least > FIST_UNLOCK) this.fistLocked = false
+    const [from, to] = this.fistLocked ? CURL_LOCKED : CURL_FREE
+    reaches.forEach((reach, finger) => {
+      const target = 1 - MathUtils.smoothstep(reach, from, to)
+      const rate = target > this.curls[finger] ? CURL_CLOSE_RATE : CURL_OPEN_RATE
+      this.curls[finger] += dt > 0 ? (target - this.curls[finger]) * (1 - Math.exp(-dt * rate)) : target - this.curls[finger]
+      this.motion[MOTION_CURL + finger] = this.curls[finger]
+    })
   }
 
   /** Arms on a held pinch and fires a shockwave when the hand opens shortly after. */
@@ -175,12 +254,14 @@ export class GestureExtractor {
   }
 
   /**
-   * MediaPipe labels handedness assuming a mirrored, selfie-style image. The frames it
-   * sees are not mirrored but the view is, so its label names the hand as it appears
-   * on screen, which is the chirality the hand model must take.
+   * Given frames that are not mirrored, as here, MediaPipe labels the subject's own
+   * hand. The view is mirrored, and a mirrored right hand is shaped like a left one,
+   * so the model takes the side opposite to the label. The wrong side would put the
+   * palm where the back should be, and the fingers would seem to bend backward.
    */
-  private updateHandedness(left: boolean, reacquired: boolean): void {
+  private updateHandedness(labelledLeft: boolean, reacquired: boolean): void {
     const hand = this.hand
+    const left = !labelledLeft
     // The label is most reliable on an open palm facing the camera, which is how a
     // sculpt starts. Turned edge-on or to its back it can flip, and a flipped model
     // would show the palm where the back should be, so it is locked while sculpting.
@@ -200,7 +281,7 @@ export class GestureExtractor {
   }
 
   /**
-   * Engages once an open hand has stayed still briefly. While engaged, a fist charges
+   * Engages once a hand has been open briefly, without sweeping fast. While engaged, a fist charges
    * an overload and a fist held for OVERLOAD_MS explodes, ending the sculpt.
    */
   private detectSculpt(openPose: number, spread: number, speed: number, reacquired: boolean, now: number): void {
@@ -219,6 +300,10 @@ export class GestureExtractor {
       hand.sculpting = false
       this.endCharge()
       this.stillSince = Number.NEGATIVE_INFINITY
+      return
+    }
+    if (reacquired && now - this.sculptLostAt < SCULPT_RESUME_MS) {
+      hand.sculpting = true
       return
     }
     if (reacquired || openPose < SCULPT_ENGAGE_POSE || speed > SCULPT_ENGAGE_SPEED) {
@@ -260,6 +345,7 @@ export class GestureExtractor {
   }
 
   release(): void {
+    if (this.hand.visible && this.hand.sculpting) this.sculptLostAt = this.lastSampleAt
     this.hand.visible = false
     // A hand that leaves lets its particles go quietly; only a held fist explodes.
     this.hand.sculpting = false

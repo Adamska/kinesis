@@ -1,30 +1,35 @@
 import { MathUtils, Vector3, type Camera } from 'three'
 import { DEFAULT_ORBIT_AXIS, FORCE_POINT_COUNT, type ForcePoint } from '../gpgpu/forceField'
+import { cueDetonation, cueShockwave, cueSummon, FREEZE_SECONDS, IMPLODE_SECONDS } from '../store/cinema'
 import { simulationBridge, useSimulationStore, type InputSource } from '../store/useSimulationStore'
 import { AutonomousFlow } from './AutonomousFlow'
 import { projectToFocalPlane } from './focalPlane'
 import { HandSculptor } from './HandSculptor'
+import { intro } from './Intro'
 import { PointerField } from './PointerField'
 import { PROFILES, type SourceProfile } from './sourceProfiles'
+import { TwinOrb } from './TwinOrb'
 
 const PINCH_RATE = 9
 const AXIS_RATE = 6
 const PRESENCE_RATE = 8
-const CARRY_RATE = 6
 const SHOCKWAVE_DECAY = 3.2
 const SHOCKWAVE_FLOOR = 0.004
 const MAX_SPEED = 9
-const HAND_STALE_MS = 400
+// Longer than the extractor's own grace period, which decides when a hand is lost.
+const HAND_STALE_MS = 900
 // After the last hand leaves, its force points stay put this long before the
 // attractor takes over, so a brief loss of tracking never sweeps across the cloud.
 const HAND_HOLD_MS = 2500
 // The attractor only gathers and bursts once nobody has steered for this long; while
 // a user is around it just circulates, so nothing ever explodes away from their hand.
 const ATTRACT_DELAY_MS = 30_000
-const HAND_DEPTH_RANGE = 0.5
-const HAND_REACH = 2.2
-// Seconds for particles to gather into a still, open hand, and to let go of it.
-const SCULPT_GATHER_S = 1.8
+// The hand stays in the thick of the cloud, whose radius is about 1.55: it leans toward
+// the viewer or away only a little, and never reaches out past the matter it stirs.
+const HAND_DEPTH_RANGE = 0.12
+const HAND_REACH = 1.35
+// Seconds for particles to gather into an open hand, and to let go of it.
+const SCULPT_GATHER_S = 0.9
 const SCULPT_RELEASE_S = 1
 // A charging fist opens a gravity well this strong, so the fluid around it is drawn
 // into a tightening vortex, and beats faster as the charge builds.
@@ -33,6 +38,11 @@ const CHARGE_RISE_RATE = 14
 const CHARGE_FALL_RATE = 5
 const PULSE_FROM_HZ = 1.5
 const PULSE_TO_HZ = 8
+// After a detonation the embers are left alone this long before an open hand can
+// take shape again.
+const REFORM_DELAY_MS = 2400
+// A hand that takes shape again this soon after it let go does so without ceremony.
+const SUMMON_REST_MS = 1500
 
 interface ForceInput {
   active: boolean
@@ -52,7 +62,6 @@ interface ForceInput {
 const previous = new Vector3()
 const velocity = new Vector3()
 const fallbackAxis = new Vector3()
-const palm: [number, number] = [0, 0]
 
 /** Picks the active input source each frame and resolves it into the shared force points. */
 export class ForceDirector {
@@ -71,17 +80,36 @@ export class ForceDirector {
   }))
   private readonly beats: number[] = Array.from({ length: FORCE_POINT_COUNT }, () => 0)
   private readonly sculptor = new HandSculptor()
+  private readonly twin = new TwinOrb()
   private readonly axes = Array.from({ length: FORCE_POINT_COUNT }, () => new Vector3())
   private readonly wasActive: boolean[] = Array.from({ length: FORCE_POINT_COUNT }, () => false)
+  /** Seconds each fist has been collapsing toward its detonation, or -1. */
+  private readonly implosions: number[] = Array.from({ length: FORCE_POINT_COUNT }, () => -1)
+  /** Seconds each point still waits, the fluid frozen, before its hand gathers. */
+  private readonly freezes: number[] = Array.from({ length: FORCE_POINT_COUNT }, () => 0)
+  private readonly staged: boolean[] = Array.from({ length: FORCE_POINT_COUNT }, () => false)
+  private readonly releasedAt: number[] = Array.from({ length: FORCE_POINT_COUNT }, () => Number.NEGATIVE_INFINITY)
+  private detonatedAt = Number.NEGATIVE_INFINITY
   private source: InputSource = 'autonomous'
   private lastHandAt = Number.NEGATIVE_INFINITY
   private lastUserAt = Number.NEGATIVE_INFINITY
   private attracting = true
 
-  update(delta: number, camera: Camera): void {
+  /** How far the fist closest to its detonation has collapsed, from 0 to 1. */
+  get implode(): number {
+    return Math.max(...simulationBridge.points.map((point) => point.implode))
+  }
+
+  /** `delta` is in real seconds and `simulated` in those of the simulation, which can run slower. */
+  update(delta: number, simulated: number, camera: Camera): void {
     const dt = Math.max(delta, 1e-4)
+    const simDt = Math.max(simulated, 1e-5)
     const now = performance.now()
-    const tracking = useSimulationStore.getState().vision === 'active'
+    const watching = useSimulationStore.getState().vision === 'active'
+    // A webcam session cuts the opening short; until then its hand is a tracked one.
+    if (watching) intro.skip()
+    intro.update(dt, now, this.sculptor.ready)
+    const tracking = watching || intro.playing
     const attracting = !tracking && now - this.lastUserAt >= ATTRACT_DELAY_MS
     if (attracting && !this.attracting) this.autonomous.restartCycle()
     this.attracting = attracting
@@ -95,9 +123,10 @@ export class ForceDirector {
       input.axis = null
     }
 
-    // The hand model is only needed once a webcam session starts.
+    // The hand model is only needed once a webcam session or the opening starts.
     if (tracking) this.sculptor.prepare((surface) => (simulationBridge.handSurface = surface))
     const source = this.gather(now, camera, tracking)
+    this.collapse(dt, now)
     if (source !== 'autonomous') this.lastUserAt = now
     // A new source starts where it is, instead of dragging its points across the cloud.
     if (source !== this.source) this.wasActive.fill(false)
@@ -114,16 +143,17 @@ export class ForceDirector {
     let sculpt = 0
     let charge = 0
     points.forEach((point, index) => {
-      this.resolve(point, index, dt, profile)
-      this.sculpt(point, index, dt, source, camera)
+      this.resolve(point, index, dt, simDt, profile, source)
+      this.sculpt(point, index, dt, simDt, now, source, camera)
       sculpt = Math.max(sculpt, point.sculpt)
       charge = Math.max(charge, point.charge)
       const steered = source !== 'autonomous' && this.inputs[index].active ? 1 : 0
       point.presence += (steered - point.presence) * (1 - Math.exp(-dt * PRESENCE_RATE))
-      point.carry += (profile.carry - point.carry) * (1 - Math.exp(-dt * CARRY_RATE))
       pinch = Math.max(pinch, point.pinch)
       impulse = Math.max(impulse, point.impulse)
     })
+
+    this.twin.update(simulationBridge.orb, points, dt, simDt)
 
     telemetry.source = source
     telemetry.gesture =
@@ -144,11 +174,34 @@ export class ForceDirector {
    * its particles let go, and snaps to its new pose the next time it sculpts. An
    * exploding fist lets go of every particle at once, so the blast throws them all.
    */
-  private sculpt(point: ForcePoint, index: number, dt: number, source: InputSource, camera: Camera): void {
+  private sculpt(
+    point: ForcePoint,
+    index: number,
+    dt: number,
+    simDt: number,
+    now: number,
+    source: InputSource,
+    camera: Camera,
+  ): void {
     const input = this.inputs[index]
     const holding = input.sculpt > 0
-    const rate = holding ? 1 / SCULPT_GATHER_S : -1 / SCULPT_RELEASE_S
+    // A hand appearing out of the fluid is staged: everything stands still for a beat,
+    // then rushes in.
+    if (!holding) this.staged[index] = false
+    else if (!this.staged[index]) {
+      this.staged[index] = true
+      if (point.sculpt === 0 && now - this.releasedAt[index] > SUMMON_REST_MS) {
+        this.freezes[index] = FREEZE_SECONDS
+        cueSummon()
+      }
+    }
+    const frozen = holding && this.freezes[index] > 0
+    this.freezes[index] = holding ? Math.max(this.freezes[index] - dt, 0) : 0
+    if (point.sculpt > 0 && !holding) this.releasedAt[index] = now
+    const rate = frozen ? 0 : holding ? 1 / SCULPT_GATHER_S : -1 / SCULPT_RELEASE_S
     point.sculpt = input.explode ? 0 : MathUtils.clamp(point.sculpt + rate * dt, 0, 1)
+    const collapse = Math.max(this.implosions[index], 0) / IMPLODE_SECONDS
+    point.implode = collapse * collapse * collapse
 
     const chargeRate = input.charge > point.charge ? CHARGE_RISE_RATE : CHARGE_FALL_RATE
     point.charge += (input.charge - point.charge) * (1 - Math.exp(-dt * chargeRate))
@@ -159,8 +212,31 @@ export class ForceDirector {
 
     const live = source === 'tracking' && input.active
     if (live && (holding || point.sculpt > 0)) {
-      this.sculptor.update(index, simulationBridge.hands[index], point.position, camera, dt)
+      this.sculptor.update(index, simulationBridge.hands[index], point.position, camera, simDt)
     } else if (point.sculpt === 0) this.sculptor.reset(index)
+    else this.sculptor.rest(index)
+  }
+
+  /**
+   * A fist that has charged all the way does not go off at once: it keeps its shape for
+   * IMPLODE_SECONDS while it collapses on itself and draws everything in, whether or
+   * not its hand is still in view, and only then detonates.
+   */
+  private collapse(dt: number, now: number): void {
+    this.implosions.forEach((elapsed, index) => {
+      if (elapsed < 0) return
+      const input = this.inputs[index]
+      input.sculpt = 1
+      input.charge = 1
+      input.pinch = 1
+      this.implosions[index] = elapsed + dt
+      if (this.implosions[index] < IMPLODE_SECONDS) return
+      this.implosions[index] = -1
+      input.explode = true
+      input.burst = true
+      this.detonatedAt = now
+      cueDetonation()
+    })
   }
 
   /** Fills the per-point inputs from the highest-priority live source. */
@@ -179,21 +255,22 @@ export class ForceDirector {
       hands.forEach((hand, index) => {
         if (!live(index)) return
         const input = this.inputs[index]
-        const [x, y] = hand.path.sample(now, palm)
+        hand.path.sample(now, hand.motion)
+        const [x, y, depth] = hand.motion
         projectToFocalPlane(
           camera,
           MathUtils.clamp(x, -1, 1) * reachX,
           MathUtils.clamp(y, -1, 1) * reachY,
-          hand.depth * HAND_DEPTH_RANGE,
+          depth * HAND_DEPTH_RANGE,
           input.target,
         )
         input.active = true
         input.burst = hand.burstPending
-        input.sculpt = hand.sculpting && this.sculptor.ready ? 1 : 0
+        const settled = now - this.detonatedAt > REFORM_DELAY_MS
+        input.sculpt = hand.sculpting && this.sculptor.ready && settled ? 1 : 0
         input.charge = input.sculpt * hand.charge
         input.pinch = Math.max(hand.pinch, input.charge * CHARGE_PULL)
-        input.explode = hand.explodePending && this.sculptor.ready
-        input.burst ||= input.explode
+        if (hand.explodePending && this.sculptor.ready && this.implosions[index] < 0) this.implosions[index] = 0
         hand.burstPending = false
         hand.explodePending = false
         // The palm normal is measured in view space; the camera's rotation carries it
@@ -201,6 +278,15 @@ export class ForceDirector {
         input.axis = this.axes[index].copy(hand.palmNormal).applyQuaternion(camera.quaternion)
       })
       return 'tracking'
+    }
+    if (intro.playing) {
+      // The opening holds the cloud together as a spark, then lets it burst.
+      const input = this.inputs[0]
+      input.active = true
+      input.target.set(0, 0, 0)
+      input.pinch = intro.pinch
+      input.burst = intro.consumeBurst()
+      return 'autonomous'
     }
     if (tracking && now - this.lastHandAt < HAND_HOLD_MS) return 'tracking'
 
@@ -225,7 +311,14 @@ export class ForceDirector {
     return 'autonomous'
   }
 
-  private resolve(point: ForcePoint, index: number, dt: number, profile: SourceProfile): void {
+  private resolve(
+    point: ForcePoint,
+    index: number,
+    dt: number,
+    simDt: number,
+    profile: SourceProfile,
+    source: InputSource,
+  ): void {
     const input = this.inputs[index]
     // A point that was idle snaps to its new input, so a hand or finger arriving does
     // not sweep across the cloud from wherever its point was last left.
@@ -242,10 +335,13 @@ export class ForceDirector {
     const pinchTarget = input.active ? input.pinch : 0
     point.pinch += (pinchTarget - point.pinch) * (1 - Math.exp(-dt * PINCH_RATE))
 
-    point.impulse *= Math.exp(-dt * SHOCKWAVE_DECAY)
+    // The blast front is part of the simulation, so it slows down with it.
+    point.impulse *= Math.exp(-simDt * SHOCKWAVE_DECAY)
     if (input.burst) {
       point.impulse = 1
       point.blast = input.explode ? 1 : 0
+      // The attractor's own bursts leave the camera alone: nobody asked for them.
+      if (!input.explode && source !== 'autonomous') cueShockwave()
     }
     if (point.impulse < SHOCKWAVE_FLOOR) {
       point.impulse = 0

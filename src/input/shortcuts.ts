@@ -30,7 +30,7 @@ export const SHORTCUTS: readonly Shortcut[] = [
   {
     keys: PALETTE_IDS.map((_, index) => String(index + 1)),
     label: `1 - ${PALETTE_IDS.length}`,
-    action: 'Palette',
+    action: 'World',
     run: (key) => useSimulationStore.getState().setPalette(PALETTE_IDS[Number(key) - 1]),
   },
   { keys: [' '], label: 'Space', action: 'Shockwave', run: () => (simulationBridge.burstRequested = true) },
@@ -40,6 +40,7 @@ export const SHORTCUTS: readonly Shortcut[] = [
   { keys: ['m'], label: 'M', action: 'Microphone', run: () => void toggleMic() },
   { keys: ['r'], label: 'R', action: 'Record clip', run: toggleRecording },
   { keys: ['w'], label: 'W', action: 'Webcam tracking', run: toggleTracking },
+  { keys: ['d'], label: 'D', action: 'Details', run: () => useSimulationStore.getState().toggleExpert() },
   { keys: ['h'], label: 'H', action: 'Hide interface', run: () => useSimulationStore.getState().toggleZen() },
   { keys: ['f'], label: 'F', action: 'Fullscreen', run: toggleFullscreen },
   {
