@@ -12,7 +12,7 @@ const SCULPT_RESUME_MS = 4000
 // One Euro tuning of the pose, in palm lengths: [min cutoff, beta, derivative cutoff].
 // Measured on a still hand, the detector's depth is about four times noisier than its
 // image plane, so depth is held steadier.
-const POSE_PLANE = [2, 6, 3] as const
+const POSE_PLANE = [2, 12, 4] as const
 const POSE_DEPTH = [1, 4, 2] as const
 
 // In a fist the detector cannot see where the fingers go: on a rigid closed fist it lets
@@ -68,10 +68,30 @@ const FIST_SPREAD = 1.3
 const REOPEN_SPREAD = 1.45
 const OVERLOAD_MS = 2000
 const REOPEN_MS = 150
+// A hand falling toward the camera hides its fingers and passes for a fist for a moment. A
+// fist only counts once it has lasted this long; its charge then dates from when it closed.
+const FIST_CONFIRM_MS = 200
 // MediaPipe's handedness flickers on ambiguous frames; a hand only changes sides
 // after this many consecutive frames agree.
 const HANDEDNESS_FRAMES = 6
+// Seen end-on or blurred, a hand is sometimes misread for a frame or two as a small hand of
+// the other side. A frame in which it changes sides and also jumps by this much, in palm
+// lengths, is not believed unless more follow.
+const MISREAD_JUMP = 0.35
+const MISREAD_FRAMES = 2
 const VELOCITY_RATE = 25
+
+// A snap of the fingers: the middle finger presses on the thumb while still reaching out,
+// for at least SNAP_PRESS_MS, then slaps down into the palm within SNAP_WINDOW_MS. The
+// index stays out, which tells it from a closing fist. Distances are in palm lengths.
+const SNAP_TOUCH = 0.3
+const SNAP_REACH = 1.15
+const SNAP_LANDED = 1.0
+const SNAP_APART = 0.35
+const SNAP_INDEX_OUT = 1.2
+const SNAP_PRESS_MS = 80
+const SNAP_WINDOW_MS = 260
+const SNAP_COOLDOWN_MS = 1000
 
 const wristToIndex = new Vector3()
 const wristToPinky = new Vector3()
@@ -80,8 +100,8 @@ const normal = new Vector3()
 /** Turns raw hand landmarks into the smoothed, distance-invariant metrics the simulation reads. */
 export class GestureExtractor {
   private readonly hand: TrackedHand
-  private readonly x = new OneEuroFilter(1.5, 10, 3)
-  private readonly y = new OneEuroFilter(1.5, 10, 3)
+  private readonly x = new OneEuroFilter(1.5, 25, 3)
+  private readonly y = new OneEuroFilter(1.5, 25, 3)
   private readonly depth = new OneEuroFilter(0.5, 0.5)
   private readonly pose = Array.from(
     { length: LANDMARK_COUNT * 3 },
@@ -102,6 +122,11 @@ export class GestureExtractor {
   private fistSince = Number.NEGATIVE_INFINITY
   private reopenSince = Number.NEGATIVE_INFINITY
   private handednessVotes = 0
+  private labelledLeft = false
+  private misreads = 0
+  private pressedSince = Number.NEGATIVE_INFINITY
+  private snapUntil = Number.NEGATIVE_INFINITY
+  private snappedAt = Number.NEGATIVE_INFINITY
 
   constructor(hand: TrackedHand) {
     this.hand = hand
@@ -155,6 +180,8 @@ export class GestureExtractor {
       MathUtils.smoothstep(thumbOut, THUMB_OUT_FROM, THUMB_OUT_TO) *
       (1 - pinch)
 
+    if (this.isMisread(landmarks, left, palm, aspect)) return
+
     // Mirror x so the cloud follows the hand like a reflection, and amplify reach so the
     // edges of the volume are comfortable to hit without leaving the camera frame.
     const centerX = at(Landmark.WRIST, 0) + at(Landmark.MIDDLE_MCP, 0)
@@ -192,6 +219,12 @@ export class GestureExtractor {
     const speed = dt > 0 ? Math.hypot(hand.vx, hand.vy) : 0
     this.detectRelease(pinch, openness, speed, dt === 0, now)
     this.detectSculpt(openPose, spread, speed, dt === 0, now)
+    this.detectSnap(
+      span(Landmark.THUMB_TIP, Landmark.MIDDLE_TIP) / palm,
+      span(Landmark.WRIST, Landmark.MIDDLE_TIP) / palm,
+      span(Landmark.WRIST, Landmark.INDEX_TIP) / palm,
+      now,
+    )
 
     this.updateHandedness(left, dt === 0)
     this.updatePalmNormal(at, aspect, dt)
@@ -200,6 +233,20 @@ export class GestureExtractor {
     hand.visible = true
     hand.seenAt = now
     this.lastSampleAt = shownAt
+  }
+
+  /** Whether a frame shows another hand than the one before, for a moment only. */
+  private isMisread(landmarks: Float32Array, left: boolean, palm: number, aspect: number): boolean {
+    const { landmarks: previous, visible } = this.hand
+    let jump = 0
+    for (let i = 0; i < landmarks.length; i += LANDMARK_STRIDE) {
+      jump += Math.hypot((landmarks[i] - previous[i]) * aspect, landmarks[i + 1] - previous[i + 1])
+    }
+    const odd = visible && left !== this.labelledLeft && jump / LANDMARK_COUNT > MISREAD_JUMP * palm
+    if (odd && ++this.misreads <= MISREAD_FRAMES) return true
+    this.misreads = 0
+    this.labelledLeft = left
+    return false
   }
 
   /**
@@ -253,6 +300,21 @@ export class GestureExtractor {
     }
   }
 
+  /** Fires when the middle finger slaps from the thumb into the palm. */
+  private detectSnap(gap: number, middleReach: number, indexReach: number, now: number): void {
+    if (gap < SNAP_TOUCH && middleReach > SNAP_REACH) {
+      if (!Number.isFinite(this.pressedSince)) this.pressedSince = now
+      if (now - this.pressedSince >= SNAP_PRESS_MS) this.snapUntil = now + SNAP_WINDOW_MS
+      return
+    }
+    this.pressedSince = Number.NEGATIVE_INFINITY
+    const landed = middleReach < SNAP_LANDED && gap > SNAP_APART && indexReach > SNAP_INDEX_OUT
+    if (!landed || now > this.snapUntil || now - this.snappedAt < SNAP_COOLDOWN_MS) return
+    this.hand.snapPending = true
+    this.snappedAt = now
+    this.snapUntil = Number.NEGATIVE_INFINITY
+  }
+
   /**
    * Given frames that are not mirrored, as here, MediaPipe labels the subject's own
    * hand. The view is mirrored, and a mirrored right hand is shaped like a left one,
@@ -292,9 +354,11 @@ export class GestureExtractor {
         if (!Number.isFinite(this.fistSince)) this.fistSince = now
       } else if (spread > REOPEN_SPREAD && Number.isFinite(this.fistSince)) {
         if (!Number.isFinite(this.reopenSince)) this.reopenSince = now
-        if (now - this.reopenSince >= REOPEN_MS) this.endCharge()
+        const confirmed = now - this.fistSince >= FIST_CONFIRM_MS
+        if (!confirmed || now - this.reopenSince >= REOPEN_MS) this.endCharge()
       }
-      hand.charge = Number.isFinite(this.fistSince) ? Math.min((now - this.fistSince) / OVERLOAD_MS, 1) : 0
+      const held = Number.isFinite(this.fistSince) ? now - this.fistSince : 0
+      hand.charge = held >= FIST_CONFIRM_MS ? Math.min(held / OVERLOAD_MS, 1) : 0
       if (hand.charge < 1) return
       hand.explodePending = true
       hand.sculpting = false
@@ -350,6 +414,8 @@ export class GestureExtractor {
     // A hand that leaves lets its particles go quietly; only a held fist explodes.
     this.hand.sculpting = false
     this.stillSince = Number.NEGATIVE_INFINITY
+    this.pressedSince = Number.NEGATIVE_INFINITY
+    this.snapUntil = Number.NEGATIVE_INFINITY
     this.endCharge()
     this.hand.path.reset()
     this.x.reset()

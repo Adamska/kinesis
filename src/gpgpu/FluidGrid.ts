@@ -13,6 +13,7 @@ import {
   type Texture,
   type WebGLRenderer,
 } from 'three'
+import carryFragment from '../shaders/fluidCarry.frag?raw'
 import curlFragment from '../shaders/fluidCurl.frag?raw'
 import divergenceFragment from '../shaders/fluidDivergence.frag?raw'
 import fluidGrid from '../shaders/fluidGrid.glsl?raw'
@@ -61,12 +62,14 @@ export class FluidGrid {
   private velocity: [WebGLRenderTarget, WebGLRenderTarget]
   private pressure: [WebGLRenderTarget, WebGLRenderTarget]
   private readonly curl: WebGLRenderTarget
+  private readonly carried: WebGLRenderTarget
   private readonly stirUniforms = createFluidUniforms()
   private readonly uniforms = {
     uFluid: { value: null as Texture | null },
     uPressure: { value: null as Texture | null },
+    uDelta: { value: 0 },
   }
-  private readonly passes: Record<'curl' | 'stir' | 'divergence' | 'pressure' | 'project', ShaderMaterial>
+  private readonly passes: Record<'curl' | 'carry' | 'stir' | 'divergence' | 'pressure' | 'project', ShaderMaterial>
 
   constructor(renderer: WebGLRenderer, detail: FluidDetail) {
     this.renderer = renderer
@@ -85,6 +88,7 @@ export class FluidGrid {
     this.velocity = [target(), target()]
     this.pressure = [target(), target()]
     this.curl = target()
+    this.carried = target()
 
     const pass = (fragment: string, uniforms: Record<string, IUniform>) =>
       new ShaderMaterial({
@@ -98,6 +102,7 @@ export class FluidGrid {
       })
     this.passes = {
       curl: pass(curlFragment, this.uniforms),
+      carry: pass(carryFragment, this.uniforms),
       stir: pass(`${sculpt}\n${handVolume}\n${orb}\n${stirFragment}`, this.stirUniforms),
       divergence: pass(divergenceFragment, this.uniforms),
       pressure: pass(pressureFragment, this.uniforms),
@@ -118,9 +123,12 @@ export class FluidGrid {
     if (dt < 1e-5) return
     const { uniforms, stirUniforms, passes } = this
     uniforms.uFluid.value = this.velocity[0].texture
+    uniforms.uDelta.value = dt
     this.render(passes.curl, this.curl)
+    this.render(passes.carry, this.carried)
 
     stirUniforms.uFluid.value = this.velocity[0].texture
+    stirUniforms.uCarried.value = this.carried.texture
     stirUniforms.uCurl.value = this.curl.texture
     stirUniforms.uDelta.value = dt
     bindFluidForces(stirUniforms, forces)
@@ -137,7 +145,7 @@ export class FluidGrid {
   }
 
   dispose(): void {
-    for (const target of [...this.velocity, ...this.pressure, this.curl]) target.dispose()
+    for (const target of [...this.velocity, ...this.pressure, this.curl, this.carried]) target.dispose()
     for (const pass of Object.values(this.passes)) pass.dispose()
     this.geometry.dispose()
     this.scene.clear()

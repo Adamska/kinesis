@@ -250,7 +250,8 @@ function createFloatTexture(data: Float32Array, width: number, height: number): 
 /**
  * Builds the GPU surface for a loaded model. Triangles are picked in proportion to
  * their rest area, so particles cover the skin evenly; each particle then takes its
- * own point inside its triangle.
+ * own point inside its triangle. The fourth channel is twice the triangle's rest area, in
+ * squared palm lengths, which tells how far the posed skin is stretched.
  */
 export function createSurface(model: HandModel): HandSurface {
   const { triangles } = model
@@ -286,6 +287,13 @@ export function createSurface(model: HandModel): HandSurface {
     samples[sample * 4 + 2] = triangles[low * 3 + 2]
     samples[sample * 4 + 3] = low
   }
+  const streams = traceStreams(model, samples)
+  // The streams are seeded by triangle number; from here on the shaders need its area.
+  for (let texel = 3; texel < samples.length; texel += 4) {
+    const triangle = samples[texel]
+    const area = cumulative[triangle] - (triangle > 0 ? cumulative[triangle - 1] : 0)
+    samples[texel] = area / model.palmLength ** 2
+  }
 
   const rows = Math.ceil(model.vertexCount / HAND_VERTEX_WIDTH)
   const vertexTexture = () =>
@@ -299,7 +307,7 @@ export function createSurface(model: HandModel): HandSurface {
     velocities: vertexTexture(),
     rows,
     samples: createFloatTexture(samples, HAND_SAMPLE_SIZE, HAND_SAMPLE_SIZE),
-    streams: createFloatTexture(traceStreams(model, samples), HAND_STREAM_STEPS * 2, HAND_STREAMS),
+    streams: createFloatTexture(streams, HAND_STREAM_STEPS * 2, HAND_STREAMS),
     hands: Array.from({ length: FORCE_POINT_COUNT }, () => ({
       joints: Array.from({ length: LANDMARK_COUNT }, () => new Vector3()),
       velocities: Array.from({ length: LANDMARK_COUNT }, () => new Vector3()),

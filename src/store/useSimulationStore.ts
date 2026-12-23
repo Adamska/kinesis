@@ -40,6 +40,8 @@ export interface TrackedHand {
   /** True for a hand that appears as a left hand on screen (the view is mirrored). */
   left: boolean
   burstPending: boolean
+  /** Set when the fingers snap; consumed by the force director. */
+  snapPending: boolean
   /** Palm normal in view space (x right, y up, z toward the viewer), mirrored like x. */
   palmNormal: Vector3
   /** Interleaved xyz of the 21 landmarks: x and y in [0, 1] image space, z relative depth. */
@@ -92,6 +94,7 @@ export const simulationBridge: SimulationBridge = {
     explodePending: false,
     left: false,
     burstPending: false,
+    snapPending: false,
     palmNormal: new Vector3(0, 0, 1),
     landmarks: new Float32Array(LANDMARK_COUNT * LANDMARK_STRIDE),
     aspect: 4 / 3,

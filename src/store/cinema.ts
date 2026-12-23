@@ -11,6 +11,11 @@ const IMPLODE_SCALE = 0.3
 const BLAST_SCALE = 0.2
 const BLAST_HOLD_SECONDS = 0.3
 const BLAST_RECOVER_SECONDS = 1.1
+// A closing fist catches the fluid, and a snap of the fingers stops it, for a beat.
+const GRIP_SCALE = 0.4
+const GRIP_SECONDS = 0.14
+const SNAP_SCALE = 0.08
+const SNAP_SECONDS = 0.1
 const SCALE_RATE = 28
 const FLASH_DECAY = 4.2
 const SHAKE_DECAY = 3.2
@@ -48,6 +53,10 @@ export interface Cinema {
   detonations: number
   /** Counts summons, likewise. */
   summons: number
+  /** Counts fists that closed on the fluid, likewise. */
+  grips: number
+  /** Counts snaps of the fingers, likewise. */
+  snaps: number
 }
 
 export const cinema: Cinema = {
@@ -62,10 +71,14 @@ export const cinema: Cinema = {
   opening: false,
   detonations: 0,
   summons: 0,
+  grips: 0,
+  snaps: 0,
 }
 
 let freezeClock = Number.POSITIVE_INFINITY
 let blastClock = Number.POSITIVE_INFINITY
+let gripClock = Number.POSITIVE_INFINITY
+let snapClock = Number.POSITIVE_INFINITY
 
 const smoothstep = (x: number) => {
   const t = Math.min(Math.max(x, 0), 1)
@@ -89,6 +102,20 @@ export function cueDetonation(): void {
   cinema.detonations++
 }
 
+/** A fist closes on the fluid it holds. */
+export function cueGrip(): void {
+  gripClock = 0
+  cinema.grips++
+  if (!REDUCED_MOTION) cinema.shake = Math.max(cinema.shake, 0.18)
+}
+
+/** Fingers snap: everything stops for an instant, and the world is another. */
+export function cueSnap(): void {
+  snapClock = 0
+  cinema.flash = Math.max(cinema.flash, 0.35)
+  cinema.snaps++
+}
+
 /** A released pinch: the same kick as a detonation, far lighter. */
 export function cueShockwave(): void {
   if (REDUCED_MOTION) return
@@ -103,6 +130,8 @@ export function cueShockwave(): void {
 export function advanceCinema(dt: number, implode: number): number {
   freezeClock += dt
   blastClock += dt
+  gripClock += dt
+  snapClock += dt
 
   let scale = 1
   let hush = implode
@@ -115,6 +144,8 @@ export function advanceCinema(dt: number, implode: number): number {
     const recovered = smoothstep((blastClock - BLAST_HOLD_SECONDS) / BLAST_RECOVER_SECONDS)
     scale = Math.min(scale, BLAST_SCALE + (1 - BLAST_SCALE) * recovered)
   }
+  if (gripClock < GRIP_SECONDS) scale = Math.min(scale, GRIP_SCALE)
+  if (snapClock < SNAP_SECONDS) scale = Math.min(scale, SNAP_SCALE)
   if (REDUCED_MOTION) scale = 1
 
   cinema.timeScale += (scale - cinema.timeScale) * (1 - Math.exp(-dt * SCALE_RATE))

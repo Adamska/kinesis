@@ -9,10 +9,12 @@ import {
   Points,
   Scene,
   ShaderMaterial,
+  Vector2,
   Vector3,
   Vector4,
   WebGLRenderTarget,
   type BufferGeometry,
+  type Camera,
   type Texture,
   type WebGLRenderer,
   Color,
@@ -50,8 +52,11 @@ export function createShadowUniforms() {
     uLightY: { value: y },
     uLightZ: { value: z },
     uShadowExtent: { value: EXTENT },
+    uSight: { value: new Vector2(1, 2 * EXTENT) },
     uShadowLow: { value: null as Texture | null },
     uShadowHigh: { value: null as Texture | null },
+    uVeilLow: { value: null as Texture | null },
+    uVeilHigh: { value: null as Texture | null },
     /** How much of the shadowing is applied, from 0 to 1. */
     uShadowStrength: { value: 0 },
   }
@@ -60,11 +65,14 @@ export function createShadowUniforms() {
 export type ShadowUniforms = ReturnType<typeof createShadowUniforms>
 
 /**
- * Renders the cloud from the key light into two half-float targets that hold a Fourier
- * opacity map: every particle adds seven coefficients, and the particle shader reads
- * back how much matter stands between the light and itself.
+ * Renders the cloud from the key light, or from the eye, into two half-float targets that
+ * hold a Fourier opacity map: every particle adds seven coefficients, and the particle
+ * shader reads back how much matter stands between the light, or the eye, and itself.
+ * From the eye this gives the cloud a body, near matter covering what lies behind it,
+ * without sorting a single particle.
  */
 export class ShadowVolume {
+  private readonly from: 'light' | 'eye'
   private readonly target = new WebGLRenderTarget(RESOLUTION, RESOLUTION, {
     count: 2,
     type: HalfFloatType,
@@ -77,13 +85,14 @@ export class ShadowVolume {
   private readonly scene = new Scene()
   private readonly camera = new OrthographicCamera(-1, 1, 1, -1, 0, 1)
 
-  constructor(geometry: BufferGeometry, size: number) {
-    const { uLightX, uLightY, uLightZ, uShadowExtent } = createShadowUniforms()
+  constructor(geometry: BufferGeometry, size: number, from: 'light' | 'eye') {
+    this.from = from
+    const { uLightX, uLightY, uLightZ, uShadowExtent, uSight } = createShadowUniforms()
     this.material = new ShaderMaterial({
       glslVersion: GLSL3,
       vertexShader: `${sculpt}\n${shadow}\n${shadowCastVertex}`,
       fragmentShader: shadowCastFragment,
-      defines: FORCE_DEFINES,
+      defines: from === 'eye' ? { ...FORCE_DEFINES, FROM_EYE: '' } : FORCE_DEFINES,
       uniforms: {
         uPositions: { value: null as Texture | null },
         uStateSize: { value: size },
@@ -94,6 +103,7 @@ export class ShadowVolume {
         uLightY,
         uLightZ,
         uShadowExtent,
+        uSight,
       },
       blending: CustomBlending,
       blendEquation: AddEquation,
@@ -111,9 +121,18 @@ export class ShadowVolume {
   }
 
   /** Renders the map for the current positions and points the receiver's uniforms at it. */
-  render(renderer: WebGLRenderer, positions: Texture, drive: readonly Vector4[], receiver: ShadowUniforms): void {
+  render(
+    renderer: WebGLRenderer,
+    camera: Camera,
+    positions: Texture,
+    drive: readonly Vector4[],
+    receiver: ShadowUniforms,
+  ): void {
     const uniforms = this.material.uniforms
     uniforms.uPositions.value = positions
+    // The camera looks at the middle of the cloud, and stays out of it.
+    receiver.uSight.value.x = camera.position.length() - EXTENT
+    uniforms.uSight.value.copy(receiver.uSight.value)
     drive.forEach((value, index) => (uniforms.uForceDrive.value as Vector4[])[index].copy(value))
 
     const previousTarget = renderer.getRenderTarget()
@@ -123,13 +142,19 @@ export class ShadowVolume {
     renderer.autoClear = true
     renderer.setClearColor(BLACK, 0)
     renderer.setRenderTarget(this.target)
-    renderer.render(this.scene, this.camera)
+    renderer.render(this.scene, this.from === 'eye' ? camera : this.camera)
     renderer.setRenderTarget(previousTarget)
     renderer.setClearColor(previousColor, clearAlpha)
     renderer.autoClear = autoClear
 
-    receiver.uShadowLow.value = this.target.textures[0]
-    receiver.uShadowHigh.value = this.target.textures[1]
+    const [low, high] = this.target.textures
+    if (this.from === 'eye') {
+      receiver.uVeilLow.value = low
+      receiver.uVeilHigh.value = high
+    } else {
+      receiver.uShadowLow.value = low
+      receiver.uShadowHigh.value = high
+    }
   }
 
   dispose(): void {

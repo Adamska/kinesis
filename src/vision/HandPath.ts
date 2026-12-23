@@ -64,6 +64,11 @@ export class HandPath {
     this.samples = Array.from({ length: CAPACITY }, vector)
   }
 
+  /** How far playback runs behind the camera, in milliseconds. */
+  get delay(): number {
+    return this.playedWait
+  }
+
   /** Adds the sample of the camera frame shown at `time`, detected by `arrival`. */
   push(time: number, values: ArrayLike<number>, arrival: number): void {
     const previous = this.times[CAPACITY - 1]

@@ -7,10 +7,10 @@ export interface SourceProfile {
   velocity: number
 }
 
-// A tracked hand is already filtered and played back along a smooth path, so it is
-// followed almost directly; the pointer and attractor keep their softer response.
+// A tracked hand already glides (see HandGlide.ts), so its point is exactly where it is;
+// the pointer and attractor get their softness here.
 export const PROFILES: Record<InputSource, SourceProfile> = {
   autonomous: { follow: 14, velocity: 10 },
   pointer: { follow: 14, velocity: 10 },
-  tracking: { follow: 120, velocity: 22 },
+  tracking: { follow: Infinity, velocity: 22 },
 }

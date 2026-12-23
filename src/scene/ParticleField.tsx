@@ -100,6 +100,7 @@ function createParticleUniforms(palette: CosinePalette, size: number) {
     uEmbers: { value: 0 },
     uTime: { value: 0 },
     uExposure: { value: 1 },
+    uBody: { value: 0 },
     uCore: { value: Array.from({ length: FORCE_POINT_COUNT }, () => new Vector4()) },
     ...createShadowUniforms(),
     ...createOrbUniforms(),
@@ -115,6 +116,8 @@ export function ParticleField({ size }: { size: number }) {
   const gl = useThree((state) => state.gl)
   const engineRef = useRef<SimulationEngine | null>(null)
   const frameTime = useRef(1 / 60)
+  const frameAt = useRef<number | null>(null)
+  const volumeTurn = useRef(0)
   const director = useMemo(() => new ForceDirector(), [])
 
   const { geometry, material, uniforms } = useMemo(() => {
@@ -143,8 +146,11 @@ export function ParticleField({ size }: { size: number }) {
 
   useEffect(() => director.pointer.attach(gl.domElement), [director, gl])
 
-  const shadows = useMemo(() => new ShadowVolume(geometry, size), [geometry, size])
-  useEffect(() => () => shadows.dispose(), [shadows])
+  const volumes = useMemo(
+    () => [new ShadowVolume(geometry, size, 'light'), new ShadowVolume(geometry, size, 'eye')],
+    [geometry, size],
+  )
+  useEffect(() => () => volumes.forEach((volume) => volume.dispose()), [volumes])
 
   useEffect(
     () => () => {
@@ -154,15 +160,21 @@ export function ParticleField({ size }: { size: number }) {
     [geometry, material],
   )
 
-  useFrame((state, delta) => {
+  useFrame((state) => {
     const engine = engineRef.current
     if (!engine) return
+    // The time this frame belongs to on the screen. By the clock it runs up to a whole
+    // refresh later, by a different amount each time, and an even movement would be drawn
+    // uneven.
+    const now = Number(document.timeline.currentTime ?? performance.now())
+    const delta = Math.max(now - (frameAt.current ?? now), 0) / 1000
+    frameAt.current = now
     const { palette, turbulence } = useSimulationStore.getState()
 
     // A frozen or slowed moment only slows the simulation: hands, camera and interface
     // keep running in real time.
     const simulated = advanceCinema(Math.min(delta, 0.1), director.implode)
-    director.update(delta, simulated, state.camera)
+    director.update(now, delta, simulated, state.camera)
     engine.step(simulated, {
       forces: simulationBridge,
       turbulence: turbulence * (1 + AUDIO_TURBULENCE_GAIN * simulationBridge.audioLevel),
@@ -206,7 +218,17 @@ export function ParticleField({ size }: { size: number }) {
     const shade = uniforms.uShadowStrength
     shade.value += ((quality.shadows ? 1 : 0) - shade.value) * (1 - Math.exp(-delta * SHADOW_RATE))
     if (shade.value < 0.005) shade.value = 0
-    else shadows.render(state.gl, engine.positionTexture, uniforms.uForceDrive.value, uniforms)
+    else {
+      // Each draws every particle, and both are soft and slow to change, so they take turns.
+      // What hides what only matters around a hand: without one the light has every turn.
+      const veiled = uniforms.uBody.value > 0
+      volumeTurn.current = veiled ? 1 - volumeTurn.current : 0
+      const fresh = uniforms.uShadowLow.value === null || (veiled && uniforms.uVeilLow.value === null)
+      volumes.forEach((volume, index) => {
+        if (!fresh && index !== volumeTurn.current) return
+        volume.render(state.gl, state.camera, engine.positionTexture, uniforms.uForceDrive.value, uniforms)
+      })
+    }
     state.gl.getDrawingBufferSize(uniforms.uResolution.value)
 
     // Focus rests on the center of the cloud and racks to the force point a user steers.
@@ -217,6 +239,11 @@ export function ParticleField({ size }: { size: number }) {
 
     const blend = 1 - Math.exp(-delta * PALETTE_BLEND_RATE)
     const target = PALETTES[palette]
+    // At rest the cloud is pure light, and its folds add up to bright filaments. Its matter
+    // turns solid around a sculpted hand, which would otherwise drown in what is behind it.
+    const body = target.look.body * Math.max(...simulationBridge.points.map((point) => point.sculpt))
+    uniforms.uBody.value += (body - uniforms.uBody.value) * blend
+    if (body === 0 && uniforms.uBody.value < 0.005) uniforms.uBody.value = 0
     uniforms.uPaletteA.value.lerp(scratch.fromArray(target.a), blend)
     uniforms.uPaletteB.value.lerp(scratch.fromArray(target.b), blend)
     uniforms.uPaletteC.value.lerp(scratch.fromArray(target.c), blend)

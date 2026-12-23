@@ -32,6 +32,8 @@ struct SkinSpot {
   float blend;
   // How visible a particle is there, from 0 to 1.
   float presence;
+  // Twice the area of its triangle at rest, in squared palm lengths; 0 if not known.
+  float area;
 };
 
 /** Texel of a vertex of the hand model in the skinned vertex textures. */
@@ -52,7 +54,9 @@ SkinSpot sculptSpot(vec2 cell, float flow) {
   SkinSpot spot;
   if (!sculptFilm(cell)) {
     int pick = int(sculptHash(cell, 3u) * float(HAND_SAMPLE_SIZE * HAND_SAMPLE_SIZE));
-    spot.from = ivec3(texelFetch(uHandSamples, ivec2(pick % HAND_SAMPLE_SIZE, pick / HAND_SAMPLE_SIZE), 0).xyz + 0.5);
+    vec4 triangle = texelFetch(uHandSamples, ivec2(pick % HAND_SAMPLE_SIZE, pick / HAND_SAMPLE_SIZE), 0);
+    spot.from = ivec3(triangle.xyz + 0.5);
+    spot.area = triangle.w;
     spot.fromEdge = vec2(sculptHash(cell, 4u), sculptHash(cell, 5u));
     if (spot.fromEdge.x + spot.fromEdge.y > 1.0) spot.fromEdge = 1.0 - spot.fromEdge;
     spot.to = spot.from;
@@ -62,6 +66,7 @@ SkinSpot sculptSpot(vec2 cell, float flow) {
     return spot;
   }
 
+  spot.area = 0.0;
   int stream = min(int(sculptHash(cell, 8u) * float(HAND_STREAMS)), HAND_STREAMS - 1);
   float reach = texelFetch(uHandStreams, ivec2(0, stream), 0).w - 1.0;
   // Streams run at their own pace, offset from one another, and like any liquid on a
@@ -103,6 +108,15 @@ vec3 triangleNormal(int hand, ivec3 corners) {
   vec3 c = texelFetch(uHandVertices, handTexel(hand, corners.z), 0).xyz;
   vec3 normal = cross(b - a, c - a) * uHandSide[hand];
   return normal / max(length(normal), 1e-12);
+}
+
+/** How many times larger the skin at a spot is than at rest, for a hand of size `palm`. */
+float skinStretch(int hand, SkinSpot spot, float palm) {
+  if (spot.area <= 0.0) return 1.0;
+  vec3 a = texelFetch(uHandVertices, handTexel(hand, spot.from.x), 0).xyz;
+  vec3 b = texelFetch(uHandVertices, handTexel(hand, spot.from.y), 0).xyz;
+  vec3 c = texelFetch(uHandVertices, handTexel(hand, spot.from.z), 0).xyz;
+  return length(cross(b - a, c - a)) / (spot.area * palm * palm);
 }
 
 /** Outward unit normal of the posed skin at a spot. */

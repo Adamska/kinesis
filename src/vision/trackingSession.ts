@@ -53,9 +53,10 @@ export function schedulePreload(): () => void {
 
 /**
  * Starts webcam hand tracking. The generation counter invalidates a start that is
- * still pending when the session is stopped or restarted.
+ * still pending when the session is stopped or restarted. Given the URL of a `recording`,
+ * that plays in place of the webcam (see testBench.ts).
  */
-export async function enableTracking(): Promise<void> {
+export async function enableTracking(recording: string | null = null): Promise<void> {
   const { vision, setVision, setVisionStage } = useSimulationStore.getState()
   if (vision === 'loading' || vision === 'active') return
 
@@ -79,7 +80,7 @@ export async function enableTracking(): Promise<void> {
         worker = null
         fail(error)
       },
-    })
+    }, recording)
     await instance.start()
     if (token !== generation) {
       instance.dispose()

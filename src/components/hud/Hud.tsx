@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { lazy, Suspense, useEffect, useState } from 'react'
 import { useSimulationStore } from '../../store/useSimulationStore'
 import { ControlDock } from './dock/ControlDock'
 import { TrackingPill } from './dock/PrimaryControls'
@@ -11,6 +11,8 @@ import { useChrome, useOpening } from './useChrome'
 import { VisionStatusPanel } from './VisionStatusPanel'
 
 const ZEN_HINT_MS = 2400
+const BENCH = new URLSearchParams(window.location.search).has('bench')
+const BenchPanel = lazy(() => import('./BenchPanel'))
 
 /** Brief reminder of the way back, shown when the interface is hidden. */
 function ZenHint({ zen }: { zen: boolean }) {
@@ -72,6 +74,13 @@ export function Hud() {
           </div>
         )}
       </header>
+      {BENCH && (
+        <aside className="absolute top-1/2 left-5 -translate-y-1/2">
+          <Suspense>
+            <BenchPanel />
+          </Suspense>
+        </aside>
+      )}
       <div className="absolute inset-0 flex flex-col items-center justify-center gap-3">
         <VisionStatusPanel />
         <ShortcutSheet />

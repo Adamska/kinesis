@@ -1,7 +1,10 @@
 import { MathUtils, Vector3, type Camera } from 'three'
 import { DEFAULT_ORBIT_AXIS, FORCE_POINT_COUNT, type ForcePoint } from '../gpgpu/forceField'
-import { cueDetonation, cueShockwave, cueSummon, FREEZE_SECONDS, IMPLODE_SECONDS } from '../store/cinema'
+import { PALETTE_IDS } from '../config/palettes'
+import { cueDetonation, cueGrip, cueShockwave, cueSnap, cueSummon, FREEZE_SECONDS, IMPLODE_SECONDS } from '../store/cinema'
 import { simulationBridge, useSimulationStore, type InputSource } from '../store/useSimulationStore'
+import { MOTION_POSE } from '../vision/handTopology'
+import { HandGlide, PLACE_GLIDE } from '../vision/HandGlide'
 import { AutonomousFlow } from './AutonomousFlow'
 import { projectToFocalPlane } from './focalPlane'
 import { HandSculptor } from './HandSculptor'
@@ -34,6 +37,8 @@ const SCULPT_RELEASE_S = 1
 // A charging fist opens a gravity well this strong, so the fluid around it is drawn
 // into a tightening vortex, and beats faster as the charge builds.
 const CHARGE_PULL = 0.3
+// A fist is felt closing once it has charged this far: a tenth of a second in.
+const GRIP_CHARGE = 0.05
 const CHARGE_RISE_RATE = 14
 const CHARGE_FALL_RATE = 5
 const PULSE_FROM_HZ = 1.5
@@ -43,6 +48,13 @@ const PULSE_TO_HZ = 8
 const REFORM_DELAY_MS = 2400
 // A hand that takes shape again this soon after it let go does so without ceremony.
 const SUMMON_REST_MS = 1500
+
+/** Snapping one's fingers brings on the next world. */
+function nextWorld(): void {
+  const { palette, setPalette } = useSimulationStore.getState()
+  setPalette(PALETTE_IDS[(PALETTE_IDS.indexOf(palette) + 1) % PALETTE_IDS.length])
+  cueSnap()
+}
 
 interface ForceInput {
   active: boolean
@@ -78,6 +90,8 @@ export class ForceDirector {
     explode: false,
     axis: null,
   }))
+  /** Of the place of each hand and its depth; the sculptor smooths its shape. */
+  private readonly glides = Array.from({ length: FORCE_POINT_COUNT }, () => new HandGlide(MOTION_POSE, PLACE_GLIDE))
   private readonly beats: number[] = Array.from({ length: FORCE_POINT_COUNT }, () => 0)
   private readonly sculptor = new HandSculptor()
   private readonly twin = new TwinOrb()
@@ -87,6 +101,8 @@ export class ForceDirector {
   private readonly implosions: number[] = Array.from({ length: FORCE_POINT_COUNT }, () => -1)
   /** Seconds each point still waits, the fluid frozen, before its hand gathers. */
   private readonly freezes: number[] = Array.from({ length: FORCE_POINT_COUNT }, () => 0)
+  /** Whether each fist has been felt closing on the fluid. */
+  private readonly gripped: boolean[] = Array.from({ length: FORCE_POINT_COUNT }, () => false)
   private readonly staged: boolean[] = Array.from({ length: FORCE_POINT_COUNT }, () => false)
   private readonly releasedAt: number[] = Array.from({ length: FORCE_POINT_COUNT }, () => Number.NEGATIVE_INFINITY)
   private detonatedAt = Number.NEGATIVE_INFINITY
@@ -100,11 +116,13 @@ export class ForceDirector {
     return Math.max(...simulationBridge.points.map((point) => point.implode))
   }
 
-  /** `delta` is in real seconds and `simulated` in those of the simulation, which can run slower. */
-  update(delta: number, simulated: number, camera: Camera): void {
+  /**
+   * `now` is the time of the frame in milliseconds, `delta` the real seconds since the one
+   * before, and `simulated` those of the simulation, which can run slower.
+   */
+  update(now: number, delta: number, simulated: number, camera: Camera): void {
     const dt = Math.max(delta, 1e-4)
     const simDt = Math.max(simulated, 1e-5)
-    const now = performance.now()
     const watching = useSimulationStore.getState().vision === 'active'
     // A webcam session cuts the opening short; until then its hand is a tracked one.
     if (watching) intro.skip()
@@ -203,6 +221,11 @@ export class ForceDirector {
     const collapse = Math.max(this.implosions[index], 0) / IMPLODE_SECONDS
     point.implode = collapse * collapse * collapse
 
+    if (input.charge === 0) this.gripped[index] = false
+    else if (!this.gripped[index] && point.sculpt > 0.6 && input.charge > GRIP_CHARGE) {
+      this.gripped[index] = true
+      cueGrip()
+    }
     const chargeRate = input.charge > point.charge ? CHARGE_RISE_RATE : CHARGE_FALL_RATE
     point.charge += (input.charge - point.charge) * (1 - Math.exp(-dt * chargeRate))
     if (input.explode || point.charge < 1e-3) point.charge = 0
@@ -212,7 +235,7 @@ export class ForceDirector {
 
     const live = source === 'tracking' && input.active
     if (live && (holding || point.sculpt > 0)) {
-      this.sculptor.update(index, simulationBridge.hands[index], point.position, camera, simDt)
+      this.sculptor.update(index, simulationBridge.hands[index], point.position, camera, now, simDt)
     } else if (point.sculpt === 0) this.sculptor.reset(index)
     else this.sculptor.rest(index)
   }
@@ -256,6 +279,7 @@ export class ForceDirector {
         if (!live(index)) return
         const input = this.inputs[index]
         hand.path.sample(now, hand.motion)
+        this.glides[index].apply(hand.motion, now)
         const [x, y, depth] = hand.motion
         projectToFocalPlane(
           camera,
@@ -271,6 +295,12 @@ export class ForceDirector {
         input.charge = input.sculpt * hand.charge
         input.pinch = Math.max(hand.pinch, input.charge * CHARGE_PULL)
         if (hand.explodePending && this.sculptor.ready && this.implosions[index] < 0) this.implosions[index] = 0
+        if (hand.snapPending) {
+          nextWorld()
+          // The new world spreads from the fingers that called it.
+          input.burst = true
+        }
+        hand.snapPending = false
         hand.burstPending = false
         hand.explodePending = false
         // The palm normal is measured in view space; the camera's rotation carries it

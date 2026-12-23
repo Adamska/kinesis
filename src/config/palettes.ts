@@ -25,6 +25,8 @@ export interface WorldLook {
   afterglow: number
   /** Height of the backdrop's glow on screen, from 0 at the bottom to 1 at the top. */
   horizon: number
+  /** How solid its matter turns around a hand: 0 for pure light, about 1 for matter that hides what is behind it. */
+  body: number
 }
 
 /** How a world sounds (see SoundEngine.ts). */
@@ -61,7 +63,7 @@ export const PALETTES = {
     c: [0.5, 0.62, 0.55],
     d: [0.5, 0.5, 0.5],
     motion: { flow: 1, grain: 1, pace: 1, lift: 0, stretch: [1, 1, 1] },
-    look: { bloom: 0.55, afterglow: 0.04, horizon: 0.46 },
+    look: { bloom: 0.55, afterglow: 0.04, horizon: 0.46, body: 0.8 },
     voice: { root: 55, scale: [0, 7, 12, 15, 19, 24], air: 0.45 },
   },
   // Thick and slow, rising up the middle and crusting over as it sinks back.
@@ -73,7 +75,7 @@ export const PALETTES = {
     c: [0.5, 0.5, 0.6],
     d: [0.5, 0.5, 0.45],
     motion: { flow: 0.75, grain: 0.8, pace: 0.6, lift: 0.14, stretch: [1, 1, 1] },
-    look: { bloom: 0.85, afterglow: 0.07, horizon: 0.24 },
+    look: { bloom: 0.85, afterglow: 0.07, horizon: 0.24, body: 1 },
     voice: { root: 41.2, scale: [0, 5, 7, 12, 17, 19], air: 0.15 },
   },
   // Heavy and sleek: a few broad, lazy swells.
@@ -85,7 +87,7 @@ export const PALETTES = {
     c: [0.5, 0.5, 0.5],
     d: [0.48, 0.5, 0.53],
     motion: { flow: 0.6, grain: 0.6, pace: 0.5, lift: 0, stretch: [1, 1, 1] },
-    look: { bloom: 0.4, afterglow: 0.025, horizon: 0.46 },
+    look: { bloom: 0.4, afterglow: 0.025, horizon: 0.46, body: 1.3 },
     voice: { root: 73.4, scale: [0, 7, 12, 19, 24, 31], air: 0.8 },
   },
   // Fine plumes unfurling as they sink, as ink does in still water.
@@ -97,7 +99,7 @@ export const PALETTES = {
     c: [0.5, 0.55, 0.45],
     d: [0.5, 0.5, 0.5],
     motion: { flow: 0.85, grain: 1.5, pace: 0.5, lift: -0.1, stretch: [1, 1, 1] },
-    look: { bloom: 0.5, afterglow: 0.09, horizon: 0.6 },
+    look: { bloom: 0.5, afterglow: 0.09, horizon: 0.6, body: 1 },
     voice: { root: 49, scale: [0, 3, 7, 10, 15, 19], air: 0.3 },
   },
   // Tall curtains of light swaying under the sky.
@@ -109,7 +111,7 @@ export const PALETTES = {
     c: [0.6, 0.8, 0.6],
     d: [0.4, 0.6, 0.45],
     motion: { flow: 1.25, grain: 1.1, pace: 1.3, lift: 0.04, stretch: [1, 0.3, 1] },
-    look: { bloom: 0.75, afterglow: 0.06, horizon: 0.72 },
+    look: { bloom: 0.75, afterglow: 0.06, horizon: 0.72, body: 0.35 },
     voice: { root: 61.7, scale: [0, 7, 14, 16, 19, 26], air: 0.65 },
   },
 } as const satisfies Record<string, CosinePalette>

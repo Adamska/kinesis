@@ -81,6 +81,7 @@ export function createPositionUniforms() {
 export function createFluidUniforms() {
   return {
     uFluid: { value: null as Texture | null },
+    uCarried: { value: null as Texture | null },
     uCurl: { value: null as Texture | null },
     uDelta: { value: 0 },
     uForcePosition: { value: vectors() },

@@ -54,6 +54,8 @@ function tick(): void {
         embers: cinema.embers,
         summons: cinema.summons,
         detonations: cinema.detonations,
+        grips: cinema.grips,
+        snaps: cinema.snaps,
         orb: orb.strength,
         squeeze: Math.min(Math.max(1 - Math.min(orb.length, orb.radius) / ORB_REST, 0), 1),
         orbBurst: orb.burst,

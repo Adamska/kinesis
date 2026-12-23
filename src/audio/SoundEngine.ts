@@ -32,9 +32,11 @@ export interface SoundState {
   hush: number
   /** Embers of the last detonation, from 1 down to 0. */
   embers: number
-  /** Running counts of hands summoned and of detonations: a change is an event. */
+  /** Running counts of moments, such as hands summoned: a change is an event. */
   summons: number
   detonations: number
+  grips: number
+  snaps: number
   /** The ball between two hands: how firmly it is held, how hard it is squeezed, its burst. */
   orb: number
   squeeze: number
@@ -73,7 +75,7 @@ export class SoundEngine {
   private readonly hum: OscillatorNode[] = []
   private readonly humGain = this.context.createGain()
   private readonly sources: AudioScheduledSourceNode[] = []
-  private previous: Pick<SoundState, 'impulse' | 'pulse' | 'summons' | 'detonations' | 'orbBurst'> | null = null
+  private previous: Pick<SoundState, 'impulse' | 'pulse' | 'summons' | 'detonations' | 'grips' | 'snaps' | 'orbBurst'> | null = null
   private root = 0
 
   constructor() {
@@ -180,6 +182,8 @@ export class SoundEngine {
     if (state.summons !== previous.summons) this.chime(voice, pan)
     if (state.detonations !== previous.detonations) this.detonate(pan)
     else if (state.impulse > 0.9 && previous.impulse <= 0.9) this.blast(pan)
+    if (state.grips !== previous.grips) this.grip(pan)
+    if (state.snaps !== previous.snaps) this.snap(voice, pan)
     this.scatter(CRACKLE_RATE * state.embers * state.embers, delta, () => this.crackle())
 
     this.previous = {
@@ -187,6 +191,8 @@ export class SoundEngine {
       pulse: state.pulse,
       summons: state.summons,
       detonations: state.detonations,
+      grips: state.grips,
+      snaps: state.snaps,
       orbBurst: state.orbBurst,
     }
   }
@@ -322,6 +328,18 @@ export class SoundEngine {
     this.rush(12000, 4000, 0.4, 0.08, pan)
     this.thump(46, 0.95, 1.5, pan, this.master)
     this.thump(92, 0.5, 0.35, pan, this.master)
+  }
+
+  /** A fist closing: a soft, dull catch. */
+  private grip(pan: number): void {
+    this.rush(900, 160, 0.12, 0.12, pan)
+    this.thump(84, 0.22, 0.1, pan)
+  }
+
+  /** Fingers snapping: a dry crack in the room, then the first notes of the new world. */
+  private snap(voice: WorldVoice, pan: number): void {
+    this.rush(9000, 2500, 0.3, 0.05, pan, 0.5)
+    this.chime(voice, pan)
   }
 
   /** The ball between two hands coming apart. */

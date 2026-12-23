@@ -9,10 +9,12 @@ import {
   loadHandModel,
   type HandBone,
   type HandModel,
+  type HandRest,
   type HandState,
   type HandSurface,
 } from '../gpgpu/handShape'
 import type { TrackedHand } from '../store/useSimulationStore'
+import { HandGlide, POSE_GLIDE } from '../vision/HandGlide'
 import { Landmark, LANDMARK_COUNT, MOTION_CURL, MOTION_POSE } from '../vision/handTopology'
 
 // World length of the palm, wrist to middle knuckle. The hand is drawn at a fixed
@@ -58,6 +60,8 @@ const THUMB_FOLD = [
 const PALM: HandBone = { from: Landmark.WRIST, to: Landmark.MIDDLE_MCP, thumb: false }
 // Joints carried rigidly by the palm: the wrist, the base of the thumb and the knuckles.
 const PALM_JOINTS = [Landmark.WRIST, 1, Landmark.INDEX_MCP, Landmark.MIDDLE_MCP, 13, Landmark.PINKY_MCP] as const
+/** First joint of the thumb and of each finger; three more follow it. */
+const CHAIN_BASES = [1, Landmark.INDEX_MCP, Landmark.MIDDLE_MCP, 13, Landmark.PINKY_MCP] as const
 const FINGER_KNUCKLES = [Landmark.INDEX_MCP, Landmark.MIDDLE_MCP, 13, Landmark.PINKY_MCP] as const
 
 const direction = new Vector3()
@@ -95,6 +99,8 @@ export class HandSculptor {
   private readonly primed: boolean[] = Array.from({ length: FORCE_POINT_COUNT }, () => false)
   private readonly joints = Array.from({ length: LANDMARK_COUNT }, () => new Vector3())
   private readonly measured = Array.from({ length: LANDMARK_COUNT }, () => new Vector3())
+  private readonly glides = Array.from({ length: FORCE_POINT_COUNT }, () => new HandGlide(LANDMARK_COUNT * 3, POSE_GLIDE))
+  private readonly offsets = new Float64Array(LANDMARK_COUNT * 3)
   private skinning: Matrix4[] = []
   private thumbBase = -1
 
@@ -123,7 +129,7 @@ export class HandSculptor {
     this.primed[index] = false
   }
 
-  update(index: number, hand: TrackedHand, center: Vector3, camera: Camera, dt: number): void {
+  update(index: number, hand: TrackedHand, center: Vector3, camera: Camera, now: number, dt: number): void {
     const { model, surface } = this
     if (!model || !surface) return
     const snap = !this.primed[index]
@@ -138,11 +144,8 @@ export class HandSculptor {
       measured[landmark].fromArray(motion, MOTION_POSE + landmark * 3).applyQuaternion(camera.quaternion)
     }
 
-    // Rigid palm: out of the model's palm frame, scaled, into the measured one.
     scaling.makeScale(scale, scale, scale)
-    rigid.multiplyMatrices(boneFrame(measured, PALM, frame), scaling).multiply(rest.inverseFrames[model.palmBone])
-    facing.copy(rest.palm).transformDirection(rigid)
-    for (const landmark of PALM_JOINTS) joints[landmark].copy(rest.joints[landmark]).applyMatrix4(rigid)
+    this.placePalm(rest, model.palmBone)
 
     // Thumb: the metacarpal swings part of the way toward its measured direction; the
     // whole chain turns with it, so the bends at its joints are kept as measured.
@@ -164,6 +167,9 @@ export class HandSculptor {
     })
 
     this.foldThumb(rest.joints, Math.min(motion[MOTION_CURL], motion[MOTION_CURL + 1]), scale)
+
+    if (snap) this.glides[index].reset()
+    this.glide(this.glides[index], rest, model.palmBone, scale, now)
 
     // The palm center sits on the force point that follows the hand.
     palmCenter.addVectors(joints[Landmark.WRIST], joints[Landmark.MIDDLE_MCP]).multiplyScalar(0.5)
@@ -223,6 +229,34 @@ export class HandSculptor {
     }
     surface.vertices.needsUpdate = true
     surface.velocities.needsUpdate = true
+  }
+
+  /** Lays the palm, out of the model's frame and scaled, into the measured one, as one block. */
+  private placePalm(rest: HandRest, palmBone: number): void {
+    rigid.multiplyMatrices(boneFrame(this.measured, PALM, frame), scaling).multiply(rest.inverseFrames[palmBone])
+    facing.copy(rest.palm).transformDirection(rigid)
+    for (const landmark of PALM_JOINTS) this.joints[landmark].copy(rest.joints[landmark]).applyMatrix4(rigid)
+  }
+
+  /**
+   * Smooths the finished pose over time. It has to be the last step: a hand turning through
+   * its edge, or a finger folding into a fist, can swing by half a palm from one frame to
+   * the next however smoothly the landmarks move. The smoothed joints only give directions,
+   * and every bone keeps its length.
+   */
+  private glide(glide: HandGlide, rest: HandRest, palmBone: number, scale: number, now: number): void {
+    const { joints, measured, offsets } = this
+    const wrist = joints[Landmark.WRIST]
+    joints.forEach((joint, landmark) => direction.subVectors(joint, wrist).toArray(offsets, landmark * 3))
+    glide.apply(offsets, now)
+    measured.forEach((joint, landmark) => joint.fromArray(offsets, landmark * 3))
+    this.placePalm(rest, palmBone)
+    correction.identity()
+    for (const base of CHAIN_BASES) {
+      for (let landmark = base + 1; landmark <= base + 3; landmark++) {
+        this.place(rest.joints, landmark, landmark - 1, scale, correction)
+      }
+    }
   }
 
   /** Stills a hand that is no longer posed, while its particles let go of it. */

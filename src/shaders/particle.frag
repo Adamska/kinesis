@@ -9,8 +9,11 @@ varying float vTone;
 varying float vIntensity;
 varying float vOpacity;
 varying float vDefocus;
+// 1 for a particle that is part of a hand's skin.
+varying float vSkin;
 
 const float TAU = 6.283185307179586;
+const float SKIN_SOFT = 0.34;
 
 // Inigo Quilez cosine palette: color(t) = a + b * cos(2 pi (c t + d)).
 vec3 palette(float t) {
@@ -34,6 +37,8 @@ void main() {
   float sharp = exp(-9.0 * r2) + 0.18 * (1.0 - r2) * (1.0 - r2);
   float bokeh = 0.32 * (smoothstep(1.0, 0.75, r2) + 0.4 * smoothstep(0.55, 0.95, r2) * step(r2, 1.0));
   float profile = mix(sharp, bokeh, vDefocus);
+  // Skin is soft all the way to its edge, so that neighbors melt into one surface.
+  profile = mix(profile, SKIN_SOFT * (1.0 - r2) * (1.0 - r2), vSkin);
   vec3 color = max(palette(vTone), 0.0) * vIntensity;
 
   gl_FragColor = vec4(color, profile * vOpacity);

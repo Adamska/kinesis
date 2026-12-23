@@ -1,7 +1,8 @@
 import { FilesetResolver, HandLandmarker } from '@mediapipe/tasks-vision'
+import { FrameSteadier } from './FrameSteadier'
 import { bypassGpu, readPixels, type CameraFrame } from './framePixels'
 import { Landmark, LANDMARK_COUNT, LANDMARK_STRIDE, MAX_HANDS } from './handTopology'
-import type { WorkerRequest, WorkerResponse } from './landmarkProtocol'
+import type { WorkerRequest, WorkerResponse, WorkerRole } from './landmarkProtocol'
 
 // The WASM runtime must match the installed @mediapipe/tasks-vision version exactly.
 const WASM_ROOT = 'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@1.2.3/wasm'
@@ -23,7 +24,8 @@ const scope = self as unknown as WorkerScope
 // which takes several times as long as following a hand. While a single hand is up, a
 // landmarker limited to one hand follows it, and the full one only looks for a second
 // hand now and then. That search holds up the next frame, which would show as a hitch in
-// a moving hand, so it waits for the hand to be still, up to a limit.
+// a moving hand, so a scout does it in a worker of its own where the machine has room for
+// one. Without a scout it waits for the hand to be still, up to a limit.
 const SEARCH_STILL_MS = 700
 const SEARCH_MOVING_MS = 4000
 // Speed under which a hand is still, in palm lengths per second.
@@ -47,8 +49,12 @@ const pair: Slot = { numHands: MAX_HANDS, landmarker: null, rebuilds: 0, time: 0
 const solo: Slot = { numHands: 1, landmarker: null, rebuilds: 0, time: 0 }
 let create: ((numHands: number, delegate: 'GPU' | 'CPU') => Promise<HandLandmarker>) | null = null
 let fatal: unknown = null
+let role: WorkerRole = 'leader'
+let scouted = false
 let following = false
 let singleFrames = 0
+let secondSeen = false
+const steadier = new FrameSteadier()
 let searchedAt = 0
 let lastHand: Float32Array | null = null
 let lastHandAt = 0
@@ -121,13 +127,13 @@ async function initialize(): Promise<void> {
   // second and freezes. The CPU keeps a steady pace whatever the GPU is doing.
   const load = (numHands: number) => build(numHands, 'CPU').catch(() => build(numHands, 'GPU'))
   pair.landmarker = await load(pair.numHands)
-  solo.landmarker = await load(solo.numHands)
+  if (role === 'leader') solo.landmarker = await load(solo.numHands)
 
   // The first inference sets up the delegate; paying for it here keeps
   // the first real camera frame fast.
   scope.postMessage({ type: 'stage', stage: 'warmup' })
   const blank = new ImageData(WARMUP_SIZE, WARMUP_SIZE)
-  for (const slot of [pair, solo]) runSlot(slot, blank, performance.now())
+  for (const slot of role === 'leader' ? [pair, solo] : [pair]) runSlot(slot, blank, performance.now())
   scope.postMessage({ type: 'ready' })
 }
 
@@ -210,14 +216,16 @@ async function rebuild(slot: Slot, cause: unknown): Promise<void> {
 }
 
 /** The single hand the light landmarker sees, if any. */
-function follow(image: ImageData, now: number): Detection | null {
-  const found = runSlot(solo, image, now)
+function follow(image: ImageData, now: number, takenAt: number): Detection | null {
+  const found = runSlot(solo, steadier.steady(image, takenAt), now)
   following = found !== null && found.hands.length > 0
   if (!found || !following) {
     lastHand = null
+    steadier.reset()
     return null
   }
   const [hand] = found.hands
+  steadier.restore(hand, image, takenAt)
   speed = lastHand ? handSpeed(lastHand, hand, (now - lastHandAt) / 1000) : Infinity
   // The original is transferred away with the result.
   lastHand = hand.slice()
@@ -231,42 +239,60 @@ function handSpeed(from: Float32Array, to: Float32Array, seconds: number): numbe
 }
 
 /** Follows a single hand with the light landmarker, and anything else with the full one. */
-function track(image: ImageData, now: number): Detection {
+function track(image: ImageData, now: number, takenAt: number): Detection {
   if (following) {
-    const followed = follow(image, now)
+    // A second hand is taken on only once both are seen in the same picture. The full
+    // landmarker does not know the hand being followed and has to find it from scratch,
+    // which from the back or edge-on it often cannot: letting go of it first would lose it.
+    if (secondSeen) {
+      secondSeen = false
+      const both = runSlot(pair, image, now)
+      if (both && both.hands.length > 1) {
+        followBoth()
+        return both
+      }
+    }
+    const followed = follow(image, now, takenAt)
     if (followed) return followed
     singleFrames = 0
   }
   const found = runSlot(pair, image, now)
   // While the full landmarker is being replaced, the light one keeps the hand alive.
-  if (!found) return follow(image, now) ?? { hands: [], left: [] }
+  if (!found) return follow(image, now, takenAt) ?? { hands: [], left: [] }
   searchedAt = now
   singleFrames = found.hands.length === 1 ? singleFrames + 1 : 0
   // The light landmarker takes over only once it sees the hand itself.
-  if (singleFrames >= SINGLE_FRAMES) return follow(image, now) ?? found
+  if (singleFrames >= SINGLE_FRAMES) return follow(image, now, takenAt) ?? found
   return found
 }
 
 /** Looks for a second hand beside the one being followed, when that is due. */
 function search(image: ImageData, now: number): void {
-  if (!following || now - searchedAt < (speed < STILL_SPEED ? SEARCH_STILL_MS : SEARCH_MOVING_MS)) return
+  if (scouted || !following || now - searchedAt < (speed < STILL_SPEED ? SEARCH_STILL_MS : SEARCH_MOVING_MS)) return
   searchedAt = now
   const found = runSlot(pair, image, now)
-  if (!found || found.hands.length < 2) return
-  // The full landmarker follows both from the next frame on.
+  if (found && found.hands.length > 1) followBoth()
+}
+
+/** Leaves both hands to the full landmarker, which has just seen them. */
+function followBoth(): void {
   following = false
+  secondSeen = false
   singleFrames = 0
+  steadier.reset()
 }
 
 async function detect(frame: CameraFrame): Promise<void> {
   const startedAt = performance.now()
   try {
     if (fatal) throw fatal
+    // Frames are dated by the camera: a busy machine takes them up at uneven intervals.
+    const takenAt = 'timestamp' in frame ? frame.timestamp / 1000 : startedAt
     const image = await readPixels(frame)
-    const found = track(image, startedAt)
+    const found = role === 'scout' ? (runSlot(pair, image, startedAt) ?? { hands: [], left: [] }) : track(image, startedAt, takenAt)
     const inferenceMs = performance.now() - startedAt
     scope.postMessage(
-      { type: 'result', ...found, inferenceMs },
+      { type: 'result', ...found, following, inferenceMs },
       found.hands.map((array) => array.buffer),
     )
     // After the result, so that this frame at least is not held up by it.
@@ -286,6 +312,15 @@ scope.addEventListener('message', ({ data }) => {
     })
     return
   }
+  if (data.type === 'scouted') {
+    scouted = data.scouted
+    return
+  }
+  if (data.type === 'second-hand') {
+    secondSeen = true
+    return
+  }
+  role = data.role
   initialize().catch((error: unknown) => {
     scope.postMessage({ type: 'error', message: error instanceof Error ? error.message : String(error) })
   })

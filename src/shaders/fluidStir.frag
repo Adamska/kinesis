@@ -1,4 +1,6 @@
 uniform sampler2D uFluid;
+// The fluid carried one step along by itself (see fluidCarry.frag).
+uniform sampler2D uCarried;
 uniform sampler2D uCurl;
 uniform float uDelta;
 uniform vec3 uForcePosition[FORCE_COUNT];
@@ -11,9 +13,13 @@ uniform vec3 uHandJointVelocities[FORCE_COUNT * HAND_JOINTS];
 
 const float MAX_SPEED = 7.0;
 // What is stirred up dies down at this rate per second.
-const float CALM_RATE = 0.4;
+const float CALM_RATE = 0.15;
 // The grid smooths small eddies away; this gives them their spin back.
-const float SWIRL = 7.0;
+const float SWIRL = 2.0;
+// The pressure cannot see motion that flips from one cell to the next, so nothing would
+// stop it from building up. It is evened out at this rate per second, which hardly
+// touches an eddy a few cells wide.
+const float EVEN_RATE = 4.0;
 // A hand is solid: it drags the fluid it touches along at its own speed. Its skin is
 // softened over SOLID_EDGE so that a thin finger is felt between two cells.
 const float SOLID_RATE = 45.0;
@@ -36,13 +42,36 @@ const float WELL_SPEED = 1.6;
 const float WELL_RATE = 4.0;
 const float ORB_STIR_RATE = 14.0;
 
+/**
+ * MacCormack advection, after Selle et al.: carrying the fluid blurs it a little at every
+ * step, which soon wears small eddies out. Carrying the result back again shows by how
+ * much, and half of that is put back. Held within the values the fluid came from, so the
+ * correction never makes up motion that was not there.
+ */
+vec3 carriedHere(ivec3 cell, vec3 place) {
+  vec3 here = fluidAt(uFluid, cell).xyz;
+  vec3 carried = fluidAt(uCarried, cell).xyz;
+  vec3 back = fluidSample(uCarried, place + here * uDelta).xyz;
+  ivec3 corner = ivec3(floor((place - here * uDelta + FLUID_HALF) / FLUID_CELL - 0.5));
+  vec3 least = vec3(1e3);
+  vec3 most = vec3(-1e3);
+  for (int k = 0; k < 8; k++) {
+    vec3 around = fluidAt(uFluid, corner + ivec3(k & 1, (k >> 1) & 1, k >> 2)).xyz;
+    least = min(least, around);
+    most = max(most, around);
+  }
+  carried = clamp(carried + 0.5 * (here - back), least, most);
+  vec3 around = fluidAt(uCarried, cell + ivec3(1, 0, 0)).xyz + fluidAt(uCarried, cell - ivec3(1, 0, 0)).xyz
+    + fluidAt(uCarried, cell + ivec3(0, 1, 0)).xyz + fluidAt(uCarried, cell - ivec3(0, 1, 0)).xyz
+    + fluidAt(uCarried, cell + ivec3(0, 0, 1)).xyz + fluidAt(uCarried, cell - ivec3(0, 0, 1)).xyz;
+  return mix(carried, around / 6.0, 1.0 - exp(-uDelta * EVEN_RATE));
+}
+
 void main() {
   ivec3 cell = fluidCell(gl_FragCoord.xy);
   vec3 place = fluidPlace(cell);
 
-  // The fluid carries its own motion along.
-  vec3 here = fluidAt(uFluid, cell).xyz;
-  vec3 velocity = fluidSample(uFluid, place - here * uDelta).xyz * exp(-uDelta * CALM_RATE);
+  vec3 velocity = carriedHere(cell, place) * exp(-uDelta * CALM_RATE);
 
   // Vorticity confinement, after Steinhoff and Fedkiw.
   vec3 curl = fluidAt(uCurl, cell).xyz;

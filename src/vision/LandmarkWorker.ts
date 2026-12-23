@@ -1,10 +1,11 @@
 import { simulationBridge } from '../store/useSimulationStore'
 import type { CameraFrame } from './framePixels'
-import type { LoadStage, WorkerRequest, WorkerResponse } from './landmarkProtocol'
+import type { LoadStage, WorkerRequest, WorkerResponse, WorkerRole } from './landmarkProtocol'
 
 export type ResultListener = (
   hands: Float32Array[],
   left: boolean[],
+  following: boolean,
   inferenceMs: number,
 ) => void
 
@@ -22,7 +23,7 @@ export class LandmarkWorker {
   private resultListener: ResultListener | null = null
   private failureListener: ((error: unknown) => void) | null = null
 
-  constructor() {
+  constructor(role: WorkerRole = 'leader') {
     this.ready = new Promise((resolve, reject) => {
       this.worker.onerror = (event) => {
         const error = event.error ?? new Error(event.message)
@@ -33,16 +34,17 @@ export class LandmarkWorker {
         if (data.type === 'stage') {
           this.stage = data.stage
           this.stageListeners.forEach((listener) => listener(data.stage))
-        } else if (data.type === 'progress') simulationBridge.telemetry.downloadedBytes = data.bytes
-        else if (data.type === 'ready') resolve()
+        } else if (data.type === 'progress') {
+          if (role === 'leader') simulationBridge.telemetry.downloadedBytes = data.bytes
+        } else if (data.type === 'ready') resolve()
         else if (data.type === 'error') reject(new Error(data.message))
-        else this.resultListener?.(data.hands, data.left, data.inferenceMs)
+        else this.resultListener?.(data.hands, data.left, data.following, data.inferenceMs)
       }
     })
     // Rejections are delivered to whoever awaits `ready`; an unobserved preload
     // failure must not surface as an unhandled rejection.
     this.ready.catch(() => undefined)
-    this.send({ type: 'init' })
+    this.send({ type: 'init', role })
   }
 
   onStage(listener: (stage: LoadStage) => void): () => void {
@@ -58,6 +60,16 @@ export class LandmarkWorker {
 
   detect(frame: CameraFrame): void {
     this.send({ type: 'frame', frame }, [frame])
+  }
+
+  /** Tells a leader whether a scout looks for the second hand in its place. */
+  setScouted(scouted: boolean): void {
+    this.send({ type: 'scouted', scouted })
+  }
+
+  /** Tells a leader that its scout has seen a second hand. */
+  announceSecondHand(): void {
+    this.send({ type: 'second-hand' })
   }
 
   terminate(): void {
